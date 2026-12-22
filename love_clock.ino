@@ -1,5 +1,11 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
+#include <WiFi.h>
+#include <time.h>
+#include "secrets.h"
+
+// Kyiv time with automatic summer/winter switch
+const char* TZ_KYIV = "EET-2EEST,M3.5.0/3,M10.5.0/4";
 
 // Describes OUR board to the library: which chip, which pins
 class LGFX : public lgfx::LGFX_Device {
@@ -33,16 +39,36 @@ LGFX tft;  // our screen object
 
 void setup() {
   tft.init();
-  tft.setRotation(1);          // landscape
-  tft.setBrightness(200);      // 0–255
+  tft.setRotation(1);
+  tft.setBrightness(200);
   tft.fillScreen(TFT_BLACK);
-  tft.setTextColor(TFT_WHITE);
-  tft.setTextSize(3);
-  tft.setCursor(20, 40);
-  tft.println("Hello, Aliska!");
-  tft.fillRect(20, 120, 80, 60, TFT_RED);
-  tft.fillRect(120, 120, 80, 60, TFT_GREEN);
-  tft.fillRect(220, 120, 80, 60, TFT_BLUE);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setCursor(10, 10);
+  tft.print("Connecting to Wi-Fi...");
+
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);                       // wait until connected
+  }
+
+  // ask internet time servers for the exact time
+  configTzTime(TZ_KYIV, "pool.ntp.org", "time.google.com");
+  tft.fillScreen(TFT_BLACK);
 }
 
-void loop() {}
+void loop() {
+  struct tm now;                      // holds hours, minutes, day...
+  if (getLocalTime(&now)) {
+    char timeStr[9], dateStr[11];
+    strftime(timeStr, sizeof(timeStr), "%H:%M:%S", &now);
+    strftime(dateStr, sizeof(dateStr), "%d.%m.%Y", &now);
+
+    tft.setTextDatum(middle_center);  // centre text on x,y
+    tft.setTextSize(5);
+    tft.drawString(timeStr, 160, 100);
+    tft.setTextSize(2);
+    tft.drawString(dateStr, 160, 160);
+  }
+  delay(1000);                        // update once per second
+}
