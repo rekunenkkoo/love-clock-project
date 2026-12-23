@@ -120,8 +120,7 @@ void hsvToRgb(float h, float s, float v, uint8_t out[3]) {
 // pick today's colours from the time
 void updatePalette(int minuteOfDay) {
   float p = ((minuteOfDay - 360 + 1440) % 1440) / 1440.0f;  // 0 at 6:00 ... 1 at next 6:00
-  float tri = (p < 0.5f) ? p * 2 : (1 - p) * 2;             // 0 -> 1 (at 18:00) -> 0
-  float hue = 250 + 90 * tri;                               // 250 blue-violet ... 340 magenta-red
+  float hue = 120 + 360 * p;   // one full circle a day: green 4:00, blue 12:00, red 20:00                               // 250 blue-violet ... 340 magenta-red
   hsvToRgb(hue + 45, 0.60f, 1.00f, topC);   // light, pastel, shifted a bit
   hsvToRgb(hue,      1.00f, 0.55f, botC);   // deep, full colour
   hsvToRgb(hue + 20, 0.80f, 0.12f, bgC);    // background: dark tint (this screen makes dark colours bluer)
@@ -674,15 +673,20 @@ void loop() {
     saveQueue();
     animFrom = openE; animStart = millis();
   }
+  
+  
 
-  // ----- once a minute: new colours and texts -----
   int minuteOfDay = now.tm_hour * 60 + now.tm_min;
+
   if (minuteOfDay != lastMinute) {
     lastMinute = minuteOfDay;
     updatePalette(minuteOfDay);
     updateTexts(now);
-    bool night = now.tm_hour >= 22 || now.tm_hour < 6;
-    tft.setBrightness(night ? 60 : 200);    // dimmer at night
+    int light = 200;                                                                 // day
+    if (minuteOfDay >= 1320 || minuteOfDay < 360) light = 60;                        // night: 22:00-6:00
+    else if (minuteOfDay >= 1260) light = map(minuteOfDay, 1260, 1320, 200, 60);     // 21:00-22:00: slowly down
+    else if (minuteOfDay < 420)   light = map(minuteOfDay, 360, 420, 60, 200);       // 6:00-7:00: slowly up
+    tft.setBrightness(light);
     redraw = true;
   }
 
