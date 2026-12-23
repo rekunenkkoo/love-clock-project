@@ -1,4 +1,5 @@
 #include "secrets.h"
+#include <LittleFS.h>         // file storage inside the chip: her photos live here
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 #include <WiFiManager.h>
@@ -7,7 +8,27 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include "font_uk.h"          // our font with Ukrainian letters
+#include "font_big.h"         // the same font, bigger: for the opening
 #include "heart_frames.h"     // 96 ready pictures of the turning heart
+
+// ========== WORDS: change them here ==========
+// The opening. "%DAYS%" turns into "124 дні разом"
+const char* const INTRO[] = {
+  "Привіт, Аліско",
+  "Я зробив це для тебе",
+  "%DAYS%",
+  "І це тільки початок ❤",
+};
+// Special days: day, month, text (the 22nd of every month is made in updateTexts)
+struct Special { int day, month; const char* text; };
+const Special SPECIAL[] = {
+  {24, 12, "З Різдвом, Аліско ❤"},
+  {25, 12, "З Різдвом, Аліско ❤"},
+  { 1,  1, "З Новим роком, Аліско ❤"},
+  {13,  1, "З Днем народження, Аліско ❤"},
+  {14,  2, "З Днем закоханих, Аліско ❤"},
+};
+// =============================================
 
 // Kyiv time with automatic summer/winter switch
 const char* TZ_KYIV   = "EET-2EEST,M3.5.0/3,M10.5.0/4";
@@ -197,6 +218,40 @@ char msgBuf[400];                 // last message from Ihor (UTF-8 text)
 volatile bool newMsg = false;     // Telegram task -> loop: "a message arrived"
 volatile bool sendHeart = false;  // loop -> Telegram task: "she tapped"
 volatile bool readNotify = false; // loop -> Telegram task: "she opened the message"
+volatile bool sendLove = false;   // loop -> Telegram task: "she pressed the heart button"
+volatile bool introNow = false;   // Telegram task -> loop: play the opening now
+
+// ---------- photos ----------
+// They are files /p0.jpg ... /p24.jpg. New photos go into the next place; when all are full, the oldest is replaced.
+const int MAXP = 25;
+volatile int photoCount = 0, photoNext = 0;   // how many we have, and where the next one goes
+bool storageOK = false;
+const char PHOTO_MARK = 1;                    // a message that starts with this byte brings a photo
+
+void photoPath(int slot, char* out, size_t size) { snprintf(out, size, "/p%d.jpg", slot); }
+int newestPhoto(int k) { return (photoNext - 1 - k + 2 * MAXP) % MAXP; }   // k = 0 newest, 1 the one before...
+void savePhotoList() { prefs.putInt("pn", photoCount); prefs.putInt("pnext", photoNext); }
+
+// read the size from the start of a JPEG file. false = not a kind of JPEG we can draw
+bool jpegSize(const char* path, int& w, int& h) {
+  File f = LittleFS.open(path, "r");
+  if (!f) return false;
+  uint8_t b[9];
+  bool ok = false;
+  if (f.read(b, 2) == 2 && b[0] == 0xFF && b[1] == 0xD8) {
+    while (f.read(b, 4) == 4 && b[0] == 0xFF) {          // blocks: FF, type, length
+      int len = b[2] << 8 | b[3];
+      if (b[1] == 0xC0 || b[1] == 0xC1) {                // normal JPEG: height and width are inside
+        if (f.read(b, 5) == 5) { h = b[1] << 8 | b[2]; w = b[3] << 8 | b[4]; ok = w > 0 && h > 0; }
+        break;
+      }
+      if (b[1] == 0xC2 || b[1] == 0xDA) break;           // "progressive" JPEG: the library can't draw it
+      f.seek(f.position() + len - 2);
+    }
+  }
+  f.close();
+  return ok;
+}
 
 // keep only what our font can show: coloured hearts become ❤, other emoji are removed
 void cleanText(char* s) {
@@ -246,6 +301,88 @@ bool tgSend(const char* text) {
   return tgRequest("sendMessage", body, answer) == 200;
 }
 
+// put a message into msgBuf for loop()
+void deliver(const String& text) {
+  while (newMsg) vTaskDelay(pdMS_TO_TICKS(50));   // loop() is still taking the previous one
+  strncpy(msgBuf, text.c_str(), sizeof(msgBuf) - 1);
+  msgBuf[sizeof(msgBuf) - 1] = 0;
+  cleanText(msgBuf);
+  newMsg = true;
+}
+
+// download a file from Telegram into our storage
+bool tgDownload(const String& fileId, const char* path) {
+  String body, answer;
+  { JsonDocument ask; ask["file_id"] = fileId; serializeJson(ask, body); }
+  if (tgRequest("getFile", body, answer) != 200) return false;
+  String url = String("https://api.telegram.org/file/bot") + BOT_TOKEN + "/";
+  { JsonDocument doc;
+    if (deserializeJson(doc, answer)) return false;
+    url += doc["result"]["file_path"] | ""; }
+  answer = String();
+  if (!tgHttp.begin(tgClient, url)) return false;
+  bool ok = false;
+  int code = tgHttp.GET(), size = tgHttp.getSize();
+  if (code == 200 && size > 0 && size < 80000) {
+    File f = LittleFS.open(path, "w");
+    if (f) { ok = tgHttp.writeToStream(&f) == size; f.close(); }
+  }
+  tgHttp.end();
+  if (!ok) tgClient.stop();
+  Serial.printf("photo: code %d, %d bytes, %s\n", code, size, ok ? "saved" : "FAILED");
+  return ok;
+}
+
+// a photo from Ihor. group = album number: an album makes only one message on her screen
+void takePhoto(const String& fileId, const String& caption, const String& group) {
+  static String lastGroup;
+  if (!storageOK) { tgSend("⚠️ Пам'ять для фото не працює"); return; }
+  int w, h;
+  if (!tgDownload(fileId, "/new.jpg") || !jpegSize("/new.jpg", w, h)) {
+    tgSend("⚠️ Не вийшло зберегти це фото. Спробуй ще раз");
+    return;
+  }
+  int slot = photoNext;
+  char path[12];
+  photoPath(slot, path, sizeof(path));
+  LittleFS.remove(path);
+  if (!LittleFS.rename("/new.jpg", path)) { tgSend("⚠️ Не вийшло зберегти це фото"); return; }
+  photoNext = (slot + 1) % MAXP;
+  if (photoCount < MAXP) photoCount = photoCount + 1;
+  savePhotoList();
+  if (group.length() == 0 || group != lastGroup)
+    deliver(String(PHOTO_MARK) + (char)(slot + 1) + (caption.length() ? caption : String("Я надіслав тобі фото ❤")));
+  lastGroup = group;
+  char reply[80];
+  snprintf(reply, sizeof(reply), "📷 Фото на годиннику (%d з %d)", (int)photoCount, MAXP);
+  tgSend(reply);
+}
+
+// commands for Ihor only
+void command(const String& c) {
+  if (c == "/gift") {
+    prefs.putBool("intro", true);
+    tgSend("🎁 Готово. Вимкни годинник: заставка зіграє один раз, коли його увімкнуть наступного разу і він знайде Wi-Fi");
+  } else if (c == "/intro") {
+    introNow = true;
+    tgSend("🎬 Показую заставку");
+  } else if (c == "/delete" && photoCount > 0) {
+    char path[12];
+    int slot = newestPhoto(0);
+    photoPath(slot, path, sizeof(path));
+    photoNext = slot;
+    photoCount = photoCount - 1;
+    savePhotoList();
+    LittleFS.remove(path);
+    tgSend("🗑 Останнє фото видалено");
+  } else {
+    char reply[330];
+    snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/gift – підготувати як подарунок\n"
+             "/intro – показати заставку зараз\n/delete – видалити останнє фото\n\nФото: %d з %d", (int)photoCount, MAXP);
+    tgSend(reply);
+  }
+}
+
 // returns true if something came (then we look again immediately)
 bool tgCheckMessages() {
   static int64_t offset = 0;                     // number of the next message we want
@@ -259,6 +396,7 @@ bool tgCheckMessages() {
 
   JsonDocument doc;
   if (deserializeJson(doc, answer)) return false;
+  answer = String();
   bool got = false;
   for (JsonObject u : doc["result"].as<JsonArray>()) {
     got = true;
@@ -266,15 +404,19 @@ bool tgCheckMessages() {
     JsonObject m = u["message"];
     bool mine = m["from"]["id"].as<int64_t>() == atoll(MY_CHAT_ID)      // written by Ihor
              && m["chat"]["id"].as<int64_t>() == atoll(MY_CHAT_ID);     // in his private chat with the bot
-    const char* text = m["text"] | "";
+    String text = m["text"] | "", caption = m["caption"] | "", group = m["media_group_id"] | "", photo;
+    for (JsonObject ph : m["photo"].as<JsonArray>()) {          // the same photo in several sizes:
+      int w = ph["width"] | 0, h = ph["height"] | 0;            // take the biggest that fits our screen
+      if (!photo.length() || (w <= 320 && h <= 320)) photo = ph["file_id"] | "";
+    }
     Serial.printf("message received, from Ihor: %s\n", mine ? "yes" : "NO");
-    if (!mine || !*text || !strcmp(text, "/start")) continue;   // only Ihor can write
-    while (newMsg) vTaskDelay(pdMS_TO_TICKS(50));   // loop() is still taking the previous one
-    strncpy(msgBuf, text, sizeof(msgBuf) - 1);
-    msgBuf[sizeof(msgBuf) - 1] = 0;
-    cleanText(msgBuf);
-    newMsg = true;
-    tgSend("💌 Доставлено на годинник");
+    if (!mine) continue;                                        // only Ihor can write
+    doc.clear();                                                // free the memory before the next request
+    if (photo.length()) takePhoto(photo, caption, group);
+    else if (text[0] == '/') command(text);
+    else if (text.length()) { deliver(text); tgSend("💌 Доставлено на годинник"); }
+    else tgSend("Я розумію тільки текст і фото 🙂");
+    break;                                                      // we ask for one message at a time
   }
   return got;
 }
@@ -341,6 +483,7 @@ void telegramTask(void*) {
         zoneAt = millis() + (detectTimezone() ? 6 * 3600000UL : 60000UL);   // every 6 hours; after a failure, in 1 min
       if (readNotify && tgSend("👀 Аліска прочитала твоє повідомлення")) readNotify = false;
       if (sendHeart && tgSend("Аліска думає про тебе ❤️")) sendHeart = false;
+      if (sendLove && tgSend("Аліска надіслала тобі сердечко ❤️")) sendLove = false;
       more = tgCheckMessages();
     }
     if (millis() - lastReport > 60000) {   // once a minute: how is the memory doing?
@@ -362,6 +505,9 @@ String pageLine[4];               // the text on the card right now
 int pageLines = 0, pageStart = 0, pageNext = 0;
 bool hasNext = false;             // the button says "Next" instead of "Close"
 char countStr[12] = "";           // "1/2"
+int pageLen = 0;                  // length of the whole message
+int pagePhoto = -1;               // the photo that came with this message (-1 = none)
+bool loveSent = false;            // she pressed the heart button on this card
 
 void saveQueue() {                // survives power cuts
   char key[4];
@@ -388,6 +534,8 @@ void dropFirst(int n) {           // forget the n oldest messages
 void loadPage() {
   const int W = 268;
   String text = queue[qPos];
+  pagePhoto = -1;
+  if (text[0] == PHOTO_MARK) { pagePhoto = text[1] - 1; text = text.substring(2); }
   int len = text.length(), pos = pageStart;
   strip.setFont(&ukFont);
   strip.setTextSize(1);
@@ -415,13 +563,14 @@ void loadPage() {
     pageLine[pageLines++] = line;
   }
   pageNext = pos;
+  pageLen = len;
   hasNext = pageNext < len || qPos + 1 < qCount;
   if (qCount > 1) snprintf(countStr, sizeof(countStr), "%d/%d", qPos + 1, qCount);
   else countStr[0] = 0;
 }
 
 // ---------- drawing ----------
-char timeStr[6] = "", dateStr[20] = "", daysStr[30] = "";
+char timeStr[6] = "", dateStr[64] = "", daysStr[30] = "";
 float openE = 0;                  // 0 = clock screen, 1 = message open, in between = moving
 
 float lerpf(float a, float b, float t) { return a + (b - a) * t; }
@@ -432,13 +581,57 @@ uint16_t blend(const uint8_t a[3], const uint8_t b[3], float t) {
 }
 const uint8_t WHITE_C[3] = {255, 255, 255};
 
+float uiA = 1;                    // 0 = texts invisible, 1 = visible (the opening fades them in)
+
+// ---------- falling hearts ----------
+const int DROPS = 22;
+float dropX[DROPS], dropY[DROPS], dropV[DROPS], dropS[DROPS];   // place, speed, size
+uint32_t rainUntil = 0;           // new hearts keep falling until then
+bool raining = false;
+
+void startRain(int seconds) {
+  if (!raining)
+    for (int k = 0; k < DROPS; k++) {
+      dropX[k] = random(5, 315); dropY[k] = -10 - random(0, 260);
+      dropV[k] = random(55, 120); dropS[k] = random(4, 9);
+    }
+  raining = true;
+  rainUntil = millis() + seconds * 1000;
+}
+
+void moveRain(float dt) {
+  if (!raining) return;
+  bool any = false, more = (int32_t)(rainUntil - millis()) > 0;
+  for (int k = 0; k < DROPS; k++) {
+    dropY[k] += dropV[k] * dt;
+    if (dropY[k] > 255 && more) { dropY[k] = -12; dropX[k] = random(5, 315); }   // back to the top
+    if (dropY[k] <= 255 && (more || dropY[k] > -12)) any = true;
+    else if (!more) dropY[k] = 300;                                              // finished
+  }
+  raining = any || more;
+}
+
+void drawRain(int top) {
+  if (!raining) return;
+  for (int k = 0; k < DROPS; k++) {
+    float r = dropS[k] * 0.5f, y = dropY[k] - top, x = dropX[k] + 5 * sinf(dropY[k] * 0.03f + k);
+    if (y < -12 || y > STRIP_H + 12) continue;
+    uint16_t c = blend(topC, botC, (k % 4) * 0.2f);
+    int ir = r + 0.5f, ix = x, iy = y;
+    strip.fillSmoothCircle(ix - ir, iy, ir, c);                  // two circles and a triangle = a heart
+    strip.fillSmoothCircle(ix + ir, iy, ir, c);
+    strip.fillTriangle(ix - 2 * ir, iy + ir / 2, ix + 2 * ir, iy + ir / 2, ix, iy + 3 * ir, c);
+  }
+}
+
 // draw the part of the screen that starts at row "top"
 void drawStrip(int top) {
   float e = openE;
   uint16_t bg = rgb(bgC);
   strip.fillSprite(bg);
+  if (e < 0.5f) drawRain(top);                        // behind everything
 
-  float a = clamp01(1 - e * 3);                       // date and counter fade out first
+  float a = clamp01(1 - e * 3) * uiA;                       // date and counter fade out first
   if (a > 0) {
     strip.setFont(&ukFont);
     strip.setTextSize(1);
@@ -448,7 +641,7 @@ void drawStrip(int top) {
     strip.drawString(daysStr, 160, 213 - top);
   }
 
-  if (qCount > 0 || e > 0) {                          // small bubble that grows into the card
+  if ((qCount > 0 && uiA >= 1) || e > 0) {                          // small bubble that grows into the card
     const uint8_t* from = qCount > 0 ? topC : bgC;    // nothing left to read: melt into the background
     int x = lerpf(226, 10, e), y = lerpf(12, 56, e), w = lerpf(52, 300, e), h = lerpf(34, 176, e);
     if (qCount > 0 && e < 0.25f)
@@ -474,25 +667,34 @@ void drawStrip(int top) {
         strip.drawString(pageLine[k].c_str(), 26, 97 + (4 - pageLines) * 12 + k * 24 - top);
       strip.setTextDatum(middle_right);
       strip.drawString(countStr, 294, 72 - top);
-      strip.fillSmoothRoundRect(24, 186 - top, 272, 38, 16, blend(cardC, btnC, b));
-      strip.setTextColor(blend(btnC, WHITE_C, b));
       strip.setTextDatum(middle_center);
-      strip.drawString(hasNext ? "Next" : "Close", hasNext ? 160 : 170, 205 - top);
-      if (!hasNext) {                                 // the x next to "Close"
-        strip.drawWideLine(127, 200 - top, 137, 210 - top, 1, blend(btnC, WHITE_C, b));
-        strip.drawWideLine(137, 200 - top, 127, 210 - top, 1, blend(btnC, WHITE_C, b));
+      if (pageNext < pageLen || pagePhoto >= 0 || hasNext) {      // one wide button
+        strip.fillSmoothRoundRect(24, 186 - top, 272, 38, 16, blend(cardC, btnC, b));
+        strip.setTextColor(blend(btnC, WHITE_C, b));
+        strip.drawString(pageNext < pageLen ? "Next" : pagePhoto >= 0 ? "See photo" : "Next", 160, 205 - top);
+      } else {                                                    // the last page: Close and a heart for Ihor
+        strip.fillSmoothRoundRect(24, 186 - top, 130, 38, 16, blend(cardC, btnC, b));
+        strip.fillSmoothRoundRect(166, 186 - top, 130, 38, 16, blend(cardC, loveSent ? cardC : topC, b));
+        uint16_t c = blend(btnC, WHITE_C, b);
+        strip.setTextColor(c);
+        strip.drawString("Close", 99, 205 - top);
+        strip.drawWideLine(56, 200 - top, 66, 210 - top, 1, c);   // the x next to "Close"
+        strip.drawWideLine(66, 200 - top, 56, 210 - top, 1, c);
+        strip.setTextColor(blend(cardC, loveSent ? WHITE_C : bgC, b));
+        strip.drawString(loveSent ? "Sent ❤" : "Send ❤", 231, 205 - top);
       }
     }
   }
 
   strip.setTextDatum(middle_center);                  // the time flies to the top right corner
-  strip.setTextColor(TFT_WHITE);
+  strip.setTextColor(blend(bgC, WHITE_C, uiA));
   if (e >= 1) { strip.setFont(&fonts::Orbitron_Light_24); strip.setTextSize(1); }
   else        { strip.setFont(&fonts::Orbitron_Light_32); strip.setTextSize(lerpf(1.0f, 0.75f, e)); }
   strip.drawString(timeStr, lerpf(160, 262, e), lerpf(150, 28, e) - top);
   strip.setTextSize(1);
 
   heart.pushSprite(&strip, (int)lerpf(160, 35, e) - HW / 2, (int)lerpf(66, 28, e) - HH / 2 - top, bg);
+  if (e >= 0.5f) drawRain(top);                       // in front of the card
   strip.pushSprite(0, top);
   tft.waitDMA();      // it is sent in the background: wait, or the next strip would overwrite it
 }
@@ -514,6 +716,28 @@ void drawHeartOnly() {
   tft.waitDMA();      // same here: do not touch the heart until it is sent
 }
 
+// Ukrainian endings: 1 день, 2 дні, 5 днів, 11 днів, 21 день
+const char* plural(long n, const char* one, const char* few, const char* many) {
+  if (n % 10 == 1 && n % 100 != 11) return one;
+  if (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14)) return few;
+  return many;
+}
+
+bool specialToday = false;
+long daysTogether = 0;
+
+// text for a special day, or false on a normal day
+bool specialText(struct tm& now, char* out, size_t size) {
+  int day = now.tm_mday, month = now.tm_mon + 1;
+  for (const Special& s : SPECIAL)
+    if (s.day == day && s.month == month) { snprintf(out, size, "%s", s.text); return true; }
+  int months = (now.tm_year + 1900 - 2026) * 12 + month - 8;     // since 22 August 2026
+  if (day != 22 || months <= 0) return false;
+  if (months % 12 == 0) snprintf(out, size, "%d %s разом ❤", months / 12, plural(months / 12, "рік", "роки", "років"));
+  else snprintf(out, size, "%d %s разом ❤", months, plural(months, "місяць", "місяці", "місяців"));
+  return true;
+}
+
 void updateTexts(struct tm& now) {
   strftime(timeStr, sizeof(timeStr), "%H:%M", &now);
   strftime(dateStr, sizeof(dateStr), "%a  %d.%m.%Y", &now);
@@ -526,7 +750,102 @@ void updateTexts(struct tm& now) {
   start.tm_isdst = -1;
   long ddate  = mktime(&start);
   long passedDays = (nowSec - ddate) / 3600 / 24;
+  daysTogether = passedDays;
   snprintf(daysStr, sizeof(daysStr), "%ld days together", passedDays);
+  specialToday = specialText(now, dateStr, sizeof(dateStr));     // on a special day it replaces the date
+}
+
+// ---------- the opening ----------
+float easeInOut(float t) { return t < 0.5f ? 4 * t * t * t : 1 - powf(2 - 2 * t, 3) / 2; }
+
+// one line in the middle of a black screen. a = 0 invisible ... 1 white
+void introLine(const char* text, float a) {
+  uint8_t g = 255 * a;
+  for (int top = 80; top < 160; top += STRIP_H) {
+    strip.fillSprite(TFT_BLACK);
+    strip.setTextSize(1);
+    strip.setTextDatum(middle_center);
+    strip.setTextColor(tft.color565(g, g, g));
+    strip.drawString(text, 160, 120 - top);
+    strip.pushSprite(0, top);
+    tft.waitDMA();
+  }
+}
+
+void playIntro(struct tm& now) {
+  updatePalette(now.tm_hour * 60 + now.tm_min);
+  updateTexts(now);
+  lgfx::PointerWrapper bigData;
+  lgfx::VLWfont bigFont;
+  bigData.set(font_big, sizeof(font_big));
+  bigFont.loadFont(&bigData);
+  tft.fillScreen(TFT_BLACK);
+  tft.setBrightness(200);
+  delay(1200);
+  for (const char* line : INTRO) {
+    char text[80];
+    if (!strcmp(line, "%DAYS%")) snprintf(text, sizeof(text), "%ld %s разом", daysTogether, plural(daysTogether, "день", "дні", "днів"));
+    else snprintf(text, sizeof(text), "%s", line);
+    strip.setFont(&bigFont);
+    if (strip.textWidth(text) > 312) strip.setFont(&ukFont);     // too long: the smaller font
+    for (uint32_t t0 = millis(); millis() - t0 < 900; )  introLine(text, (millis() - t0) / 900.0f);
+    introLine(text, 1);
+    delay(2000);
+    for (uint32_t t0 = millis(); millis() - t0 < 700; )  introLine(text, 1 - (millis() - t0) / 700.0f);
+    introLine(text, 0);
+    delay(350);
+  }
+  strip.setFont(&ukFont);                                        // bigFont disappears at the end of this function
+
+  // finale: the heart grows, hearts fall, then the clock appears
+  uint8_t realBg[3] = {bgC[0], bgC[1], bgC[2]};
+  startRain(12);
+  uint32_t t0 = millis(), last = t0;
+  for (;;) {
+    uint32_t ms = millis();
+    float t = (ms - t0) / 1000.0f;
+    if (t > 4.5f) break;
+    float grow = easeInOut(clamp01(t / 2.5f));
+    for (int c = 0; c < 3; c++) bgC[c] = realBg[c] * clamp01(t / 2.5f);
+    uiA = clamp01((t - 3) / 1.4f);                               // the texts come last
+    moveRain((ms - last) / 1000.0f);
+    last = ms;
+    int frame = (int)(t * 0.5f * HEART_FRAMES) % HEART_FRAMES;
+    drawHeart(frame, 0.06f + 0.94f * grow);
+    drawScreen();
+  }
+  for (int c = 0; c < 3; c++) bgC[c] = realBg[c];
+  uiA = 1;
+}
+
+// ---------- looking at photos ----------
+int dayLight = 200;               // screen brightness right now (depends on the hour)
+
+void fadeLight(int from, int to) {
+  for (int k = 1; k <= 12; k++) { tft.setBrightness(from + (to - from) * k / 12); delay(14); }
+}
+
+void showPhoto(int slot) {
+  char path[12];
+  photoPath(slot, path, sizeof(path));
+  fadeLight(dayLight, 0);
+  tft.fillScreen(rgb(bgC));
+  int w, h;
+  bool ok = jpegSize(path, w, h);
+  if (ok) {
+    float scale = min(320.0f / w, 240.0f / h);                   // as big as possible, nothing cut off
+    ok = tft.drawJpgFile(LittleFS, path, (320 - w * scale) / 2, (240 - h * scale) / 2, 320, 240, 0, 0, scale, scale);
+  }
+  if (!ok) {
+    tft.setFont(&ukFont); tft.setTextSize(1); tft.setTextDatum(middle_center);
+    tft.setTextColor(TFT_WHITE);
+    tft.drawString("This photo can't be opened", 160, 120);
+    tft.setFont(&fonts::Font0);
+  }
+  tft.fillSmoothCircle(298, 22, 15, rgb(cardC));                 // the x: back to the clock
+  tft.drawWideLine(292, 16, 304, 28, 1.3f, TFT_WHITE);
+  tft.drawWideLine(304, 16, 292, 28, 1.3f, TFT_WHITE);
+  fadeLight(0, dayLight);
 }
 
 // Connect to Wi-Fi. We keep our OWN copy of the name and password, so a power cut never erases them.
@@ -585,6 +904,11 @@ void setup() {
             : prefs.getString("tzrule", TZ_KYIV);          // auto: start with the last one we found
   configTzTime(tz.c_str(), "pool.ntp.org", "time.google.com");
 
+  storageOK = LittleFS.begin(true);            // photo storage (prepared by itself the first time)
+  photoCount = prefs.getInt("pn", 0);
+  photoNext = prefs.getInt("pnext", 0);
+  introNow = prefs.getBool("intro", false);    // Ihor sent /gift: play the opening after this start
+
   // then the heart and the sprites, from the memory that is left
   heart.setColorDepth(16);
   heart.createSprite(HW, HH);
@@ -592,6 +916,8 @@ void setup() {
   strip.createSprite(320, STRIP_H);
   ukData.set(font_uk, sizeof(font_uk));
   ukFont.loadFont(&ukData);                    // our Ukrainian font
+  Serial.printf("photos: %d, storage %u of %u bytes used\n", (int)photoCount,
+                (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes());
   Serial.printf("usable memory: %u, biggest block %u\n",
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
@@ -609,6 +935,17 @@ void loop() {
   static bool redraw = true;
   static uint32_t animStart = 0, openedAt = 0;
   static float animFrom = 0;
+  static int photoK = -1;                   // the photo she is looking at (0 = newest), -1 = none
+  static uint32_t photoAt = 0, photoSince = 0;
+
+  // ----- the opening -----
+  if (introNow && !isOpen && photoK < 0) {
+    playIntro(now);
+    introNow = false;
+    prefs.putBool("intro", false);          // only once
+    lastMinute = -1;
+    return;
+  }
 
   // ----- a message arrived -----
   if (newMsg) {
@@ -635,34 +972,78 @@ void loop() {
     return;                                 // read the time again with the new zone
   }
 
-  // ----- taps (one tap = finger down; holding it does nothing more) -----
-  static uint32_t lastTap = 0, lastTouch = 0;
+  // ----- finger: a short tap, or a long hold -----
+  static uint32_t lastTap = 0, lastTouch = 0, downAt = 0;
+  static int32_t downX = 0;
+  static bool down = false, held = false;
   int32_t tx, ty;
-  bool close = false;
+  bool close = false, tap = false, hold = false;
   if (tft.getTouch(&tx, &ty)) {
-    bool newTap = millis() - lastTouch > 150 && millis() - lastTap > 400;
     lastTouch = millis();
-    if (newTap) {
-      lastTap = millis();
-      if (isOpen) {
-        openedAt = millis();
-        if (openE < 1) { }                                      // still opening: ignore
-        else if (!hasNext) close = true;
-        else {
-          if (pageNext < (int)strlen(queue[qPos])) pageStart = pageNext;   // the rest of a long message
-          else { qPos++; pageStart = 0; }                                  // the next message
-          loadPage();
-          redraw = true;
-        }
-      } else if (qCount > 0) {              // open the first message
-        isOpen = true;
-        qPos = 0; pageStart = 0;
+    if (!down) { down = true; held = false; downAt = millis(); downX = tx; Serial.printf("touch at x=%d y=%d\n", (int)tx, (int)ty); }
+    if (!held && millis() - downAt > 600) { held = true; hold = true; }
+  } else if (down && millis() - lastTouch > 60) {               // finger lifted
+    down = false;
+    if (!held) tap = true;
+  }
+  if (hold && (isOpen || photoK >= 0 || photoCount == 0)) { hold = false; tap = true; }   // nothing to hold for here
+
+  // ----- photos -----
+  if (photoK >= 0) {
+    if ((tap && downX > 250) || millis() - photoSince > 300000 || photoCount == 0) {      // the x, or 5 minutes
+      photoK = -1;
+      fadeLight(dayLight, 0);
+      drawScreen();
+      fadeLight(0, dayLight);
+      openedAt = millis();
+      redraw = true;
+    } else if (tap || millis() - photoAt > 10000) {             // next one: a tap, or by itself after 10 s
+      if (photoCount > 1 || tap) { photoK = (photoK + 1) % photoCount; showPhoto(newestPhoto(photoK)); }
+      photoAt = millis();
+    }
+    delay(5);
+    return;
+  }
+  if (hold) {
+    photoK = 0;
+    showPhoto(newestPhoto(0));
+    photoAt = photoSince = millis();
+    return;
+  }
+
+  // ----- taps -----
+  if (tap) {
+    lastTap = millis();
+    if (isOpen) {
+      openedAt = millis();
+      if (openE < 1) { }                                        // still opening: ignore
+      else if (pageNext < pageLen) { pageStart = pageNext; loadPage(); redraw = true; }   // the rest of a long message
+      else if (pagePhoto >= 0) {                                // "See photo"
+        int slot = pagePhoto;
+        photoK = 0;
+        for (int k = 0; k < photoCount; k++) if (newestPhoto(k) == slot) photoK = k;
+        memmove(queue[qPos], queue[qPos] + 2, sizeof(queue[0]) - 2);   // seen: now it is a normal message
+        saveQueue();
         loadPage();
-        animFrom = openE; animStart = openedAt = millis();
-        readNotify = true;                  // tell Ihor she has read it
-      } else {
-        sendHeart = true;                   // nothing to read: "Aliska is thinking of you"
+        showPhoto(newestPhoto(photoK));
+        photoAt = photoSince = millis();
+        return;
       }
+      else if (hasNext) { qPos++; pageStart = 0; loadPage(); redraw = true; }             // the next message
+      else if (downX > 160) {                                   // the heart button (right half)
+        if (!loveSent) { loveSent = true; sendLove = true; startRain(4); redraw = true; }
+      }
+      else close = true;
+    } else if (qCount > 0) {                // open the first message
+      isOpen = true;
+      loveSent = false;
+      qPos = 0; pageStart = 0;
+      loadPage();
+      animFrom = openE; animStart = openedAt = millis();
+      readNotify = true;                    // tell Ihor she has read it
+    } else {
+      sendHeart = true;                     // nothing to read: "Aliska is thinking of you"
+      startRain(4);
     }
   }
   if (isOpen && millis() - openedAt > 180000) close = true;     // forgotten: close after 3 min
@@ -686,7 +1067,9 @@ void loop() {
     if (minuteOfDay >= 1320 || minuteOfDay < 360) light = 60;                        // night: 22:00-6:00
     else if (minuteOfDay >= 1260) light = map(minuteOfDay, 1260, 1320, 200, 60);     // 21:00-22:00: slowly down
     else if (minuteOfDay < 420)   light = map(minuteOfDay, 360, 420, 60, 200);       // 6:00-7:00: slowly up
+    dayLight = light;
     tft.setBrightness(light);
+    if (specialToday && !isOpen && minuteOfDay % 5 == 0) startRain(10);      // special day: hearts every 5 minutes
     redraw = true;
   }
 
@@ -707,6 +1090,10 @@ void loop() {
   bool tapped = lastTap && ms - lastTap < 1200 && !isOpen;
   turn += (ms - lastDraw) / 1000.0f * (tapped ? 1.6f : 0.35f);   // spins faster for a moment after a tap
   turn -= floorf(turn);
+  moveRain((ms - lastDraw) / 1000.0f);
+  static bool wasRaining = false;
+  if (raining || wasRaining) redraw = true; // the whole screen moves (and one last time to clean up)
+  wasRaining = raining;
   lastDraw = ms;
   int frame = (int)(turn * HEART_FRAMES) % HEART_FRAMES;
   if (frame == lastFrame && !redraw) { delay(2); return; }       // same picture: nothing to do
