@@ -9,15 +9,21 @@
 #include <ArduinoJson.h>
 #include "font_uk.h"          // our font with Ukrainian letters
 #include "font_big.h"         // the same font, bigger: for the opening
+#include "emoji.h"            // colour emoji for the opening
 #include "heart_frames.h"     // 96 ready pictures of the turning heart
 
 // ========== WORDS: change them here ==========
-// The opening. "%DAYS%" turns into "124 дні разом"
-const char* const INTRO[] = {
-  "Привіт, Аліско",
-  "Я зробив це для тебе",
-  "%DAYS%",
-  "І це тільки початок ❤",
+// The opening. \n = new line. The number is a picture from emoji.h, -1 = no picture
+struct Intro { const char* text; int emoji; };
+const Intro INTRO[] = {
+  {"Привіт, Аліско!", 0},
+  {"Ігор зробив мене\nспеціально для тебе", 1},
+  {"Він просив мене\nпереказати, що...", 2},
+  {"Він тебе неймовірно\nсильно любить", 3},
+  {"А також дуже сильно\nпишається тобою", 4},
+  {"Це ваше перше\nРіздво разом", 5},
+  {"Тепер я буду\nтвоїм помічником", 6},
+  {"Тож приємно\nпознайомитись!", 7},
 };
 // Special days: day, month, text (the 22nd of every month is made in updateTexts)
 struct Special { int day, month; const char* text; };
@@ -222,15 +228,67 @@ volatile bool sendLove = false;   // loop -> Telegram task: "she pressed the hea
 volatile bool introNow = false;   // Telegram task -> loop: play the opening now
 
 // ---------- photos ----------
-// They are files /p0.jpg ... /p24.jpg. New photos go into the next place; when all are full, the oldest is replaced.
+// Every photo has its own number that never changes: photo 7 is the file /p7.jpg, and /i7.txt keeps its
+// Telegram id, so that the bot can send it back to Ihor. photoIds holds the numbers, from the oldest to the newest.
 const int MAXP = 25;
-volatile int photoCount = 0, photoNext = 0;   // how many we have, and where the next one goes
+int32_t photoIds[MAXP];
+volatile int photoCount = 0;
+int photoNextId = 0;
 bool storageOK = false;
-const char PHOTO_MARK = 1;                    // a message that starts with this byte brings a photo
+portMUX_TYPE photoLock = portMUX_INITIALIZER_UNLOCKED;   // two cores use the list: one at a time
+const char PHOTO_MARK = 1, PHOTO_END = 2;     // a message with a photo: mark, number, end, text
 
-void photoPath(int slot, char* out, size_t size) { snprintf(out, size, "/p%d.jpg", slot); }
-int newestPhoto(int k) { return (photoNext - 1 - k + 2 * MAXP) % MAXP; }   // k = 0 newest, 1 the one before...
-void savePhotoList() { prefs.putInt("pn", photoCount); prefs.putInt("pnext", photoNext); }
+void photoPath(int id, char* out, size_t size) { snprintf(out, size, "/p%d.jpg", id); }
+
+void savePhotoList() {
+  prefs.putBytes("pids", photoIds, sizeof(photoIds));
+  prefs.putInt("pcount", photoCount);
+  prefs.putInt("pnid", photoNextId);
+}
+
+void loadPhotoList() {
+  if (prefs.isKey("pcount")) {
+    prefs.getBytes("pids", photoIds, sizeof(photoIds));
+    photoNextId = prefs.getInt("pnid", 0);
+    photoCount = prefs.getInt("pcount", 0);
+  } else {                                    // photos from the previous version of this program
+    int n = prefs.getInt("pn", 0), next = prefs.getInt("pnext", 0);
+    for (int k = 0; k < n; k++) photoIds[k] = (next - n + k + 2 * MAXP) % MAXP;
+    photoNextId = MAXP;
+    photoCount = n;
+    savePhotoList();
+  }
+}
+
+// where a photo is in the list, -1 = not there any more
+int findPhoto(int id) {
+  int found = -1;
+  portENTER_CRITICAL(&photoLock);
+  for (int k = 0; k < photoCount; k++) if (photoIds[k] == id) found = k;
+  portEXIT_CRITICAL(&photoLock);
+  return found;
+}
+
+bool removePhoto(int id) {
+  int k = findPhoto(id);
+  if (k < 0) return false;
+  portENTER_CRITICAL(&photoLock);
+  for (int j = k; j + 1 < photoCount; j++) photoIds[j] = photoIds[j + 1];
+  photoCount = photoCount - 1;
+  portEXIT_CRITICAL(&photoLock);
+  savePhotoList();
+  char path[16];
+  photoPath(id, path, sizeof(path));
+  LittleFS.remove(path);
+  snprintf(path, sizeof(path), "/i%d.txt", id);
+  if (LittleFS.exists(path)) LittleFS.remove(path);
+  return true;
+}
+
+// draw a JPEG file on the screen or on a sprite
+template <class G> bool jpgTo(G& g, const char* path, int x, int y, float scale) {
+  return g.drawJpgFile(LittleFS, path, x, y, g.width(), g.height(), 0, 0, scale, scale);
+}
 
 // read the size from the start of a JPEG file. false = not a kind of JPEG we can draw
 bool jpegSize(const char* path, int& w, int& h) {
@@ -337,25 +395,71 @@ bool tgDownload(const String& fileId, const char* path) {
 void takePhoto(const String& fileId, const String& caption, const String& group) {
   static String lastGroup;
   if (!storageOK) { tgSend("⚠️ Пам'ять для фото не працює"); return; }
+  while (photoCount > 0 && (photoCount >= MAXP || LittleFS.totalBytes() - LittleFS.usedBytes() < 90000))
+    removePhoto(photoIds[0]);                 // full: the oldest photo goes
   int w, h;
   if (!tgDownload(fileId, "/new.jpg") || !jpegSize("/new.jpg", w, h)) {
     tgSend("⚠️ Не вийшло зберегти це фото. Спробуй ще раз");
     return;
   }
-  int slot = photoNext;
-  char path[12];
-  photoPath(slot, path, sizeof(path));
+  int id = photoNextId;
+  char path[16];
+  photoPath(id, path, sizeof(path));
   LittleFS.remove(path);
   if (!LittleFS.rename("/new.jpg", path)) { tgSend("⚠️ Не вийшло зберегти це фото"); return; }
-  photoNext = (slot + 1) % MAXP;
-  if (photoCount < MAXP) photoCount = photoCount + 1;
+  snprintf(path, sizeof(path), "/i%d.txt", id);
+  File f = LittleFS.open(path, "w");
+  if (f) { f.print(fileId); f.close(); }
+  portENTER_CRITICAL(&photoLock);
+  photoIds[photoCount] = id;
+  photoCount = photoCount + 1;
+  portEXIT_CRITICAL(&photoLock);
+  photoNextId = id + 1;
   savePhotoList();
   if (group.length() == 0 || group != lastGroup)
-    deliver(String(PHOTO_MARK) + (char)(slot + 1) + (caption.length() ? caption : String("Я надіслав тобі фото ❤")));
+    deliver(String(PHOTO_MARK) + String(id) + String(PHOTO_END) + (caption.length() ? caption : String("Я надіслав тобі фото ❤")));
   lastGroup = group;
   char reply[80];
   snprintf(reply, sizeof(reply), "📷 Фото на годиннику (%d з %d)", (int)photoCount, MAXP);
   tgSend(reply);
+}
+
+// send every photo back to Ihor, each with a command that removes it
+void listPhotos() {
+  if (photoCount == 0) { tgSend("На годиннику немає фото"); return; }
+  int32_t ids[MAXP];
+  int n = photoCount;
+  memcpy(ids, photoIds, sizeof(ids));
+  for (int k = 0; k < n; k++) {
+    char path[16], caption[80];
+    snprintf(path, sizeof(path), "/i%d.txt", (int)ids[k]);
+    snprintf(caption, sizeof(caption), "Фото %d з %d\nВидалити: /remove_%d", k + 1, n, (int)ids[k]);
+    String fileId;
+    if (LittleFS.exists(path)) { File f = LittleFS.open(path, "r"); fileId = f.readString(); f.close(); }
+    bool sent = false;
+    if (fileId.length()) {
+      JsonDocument doc;
+      doc["chat_id"] = MY_CHAT_ID;
+      doc["photo"] = fileId;
+      doc["caption"] = caption;
+      String body, answer;
+      serializeJson(doc, body);
+      sent = tgRequest("sendPhoto", body, answer) == 200;
+    }
+    if (!sent) tgSend(caption);
+  }
+  tgSend("Видалити всі: /remove_all");
+}
+
+// the list of commands behind the "Menu" button in Ihor's chat with the bot
+bool sendMenu() {
+  String body = String("{\"scope\":{\"type\":\"chat\",\"chat_id\":") + MY_CHAT_ID + "},\"commands\":["
+    "{\"command\":\"photos\",\"description\":\"Показати всі фото на годиннику\"},"
+    "{\"command\":\"remove\",\"description\":\"Видалити фото\"},"
+    "{\"command\":\"intro\",\"description\":\"Показати заставку зараз\"},"
+    "{\"command\":\"gift\",\"description\":\"Підготувати як подарунок\"}]}";
+  String answer;
+  return tgRequest("setMyCommands", body, answer) == 200;
 }
 
 // commands for Ihor only
@@ -366,19 +470,17 @@ void command(const String& c) {
   } else if (c == "/intro") {
     introNow = true;
     tgSend("🎬 Показую заставку");
-  } else if (c == "/delete" && photoCount > 0) {
-    char path[12];
-    int slot = newestPhoto(0);
-    photoPath(slot, path, sizeof(path));
-    photoNext = slot;
-    photoCount = photoCount - 1;
-    savePhotoList();
-    LittleFS.remove(path);
-    tgSend("🗑 Останнє фото видалено");
+  } else if (c == "/photos" || c == "/remove") {
+    listPhotos();
+  } else if (c == "/remove_all") {
+    while (photoCount > 0) removePhoto(photoIds[0]);
+    tgSend("🗑 Усі фото видалено");
+  } else if (c.startsWith("/remove_")) {
+    tgSend(removePhoto(c.substring(8).toInt()) ? "🗑 Видалено" : "Такого фото вже немає");
   } else {
     char reply[330];
     snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/gift – підготувати як подарунок\n"
-             "/intro – показати заставку зараз\n/delete – видалити останнє фото\n\nФото: %d з %d", (int)photoCount, MAXP);
+             "/intro – показати заставку зараз\n/photos – усі фото, і як їх видалити\n\nФото: %d з %d", (int)photoCount, MAXP);
     tgSend(reply);
   }
 }
@@ -476,6 +578,7 @@ void telegramTask(void*) {
   tgHttp.setTimeout(8000);
   uint32_t lastReport = 0;
   uint32_t zoneAt = 0;                 // when to look up the time zone next
+  bool menuSent = false;
   for (;;) {
     bool more = false;
     if (WiFi.status() == WL_CONNECTED) {
@@ -484,6 +587,7 @@ void telegramTask(void*) {
       if (readNotify && tgSend("👀 Аліска прочитала твоє повідомлення")) readNotify = false;
       if (sendHeart && tgSend("Аліска думає про тебе ❤️")) sendHeart = false;
       if (sendLove && tgSend("Аліска надіслала тобі сердечко ❤️")) sendLove = false;
+      if (!menuSent) menuSent = sendMenu();
       more = tgCheckMessages();
     }
     if (millis() - lastReport > 60000) {   // once a minute: how is the memory doing?
@@ -535,7 +639,11 @@ void loadPage() {
   const int W = 268;
   String text = queue[qPos];
   pagePhoto = -1;
-  if (text[0] == PHOTO_MARK) { pagePhoto = text[1] - 1; text = text.substring(2); }
+  if (text[0] == PHOTO_MARK) {              // mark, number, end, text
+    int end = text.indexOf(PHOTO_END);
+    if (end > 0) pagePhoto = text.substring(1, end).toInt();
+    text = text.substring(end > 0 ? end + 1 : 2);
+  }
   int len = text.length(), pos = pageStart;
   strip.setFont(&ukFont);
   strip.setTextSize(1);
@@ -758,15 +866,29 @@ void updateTexts(struct tm& now) {
 // ---------- the opening ----------
 float easeInOut(float t) { return t < 0.5f ? 4 * t * t * t : 1 - powf(2 - 2 * t, 3) / 2; }
 
-// one line in the middle of a black screen. a = 0 invisible ... 1 white
-void introLine(const char* text, float a) {
+// one page on a black screen: a picture and up to two lines. a = 0 invisible ... 1 bright
+void introPage(const char* line1, const char* line2, int emoji, float a) {
   uint8_t g = 255 * a;
-  for (int top = 80; top < 160; top += STRIP_H) {
+  int k32 = a * 32, rise = (1 - a) * 14;                         // comes up a little while it appears
+  int y1 = emoji >= 0 ? (line2[0] ? 142 : 156) : (line2[0] ? 104 : 120);
+  uint16_t* buf = (uint16_t*)strip.getBuffer();
+  for (int top = 0; top < 240; top += STRIP_H) {
     strip.fillSprite(TFT_BLACK);
+    if (emoji >= 0)
+      for (int j = 0; j < EMOJI; j++) {
+        int y = 44 + rise + j - top;
+        if (y < 0 || y >= STRIP_H) continue;
+        for (int i = 0; i < EMOJI; i++) {
+          uint32_t c = emojiData[emoji][j * EMOJI + i];
+          c = ((c | c << 16) & 0x07E0F81F) * k32 >> 5 & 0x07E0F81F;           // darker or brighter, all three colours at once
+          buf[y * 320 + 128 + i] = __builtin_bswap16((uint16_t)(c | c >> 16));
+        }
+      }
     strip.setTextSize(1);
     strip.setTextDatum(middle_center);
     strip.setTextColor(tft.color565(g, g, g));
-    strip.drawString(text, 160, 120 - top);
+    strip.drawString(line1, 160, y1 + rise - top);
+    strip.drawString(line2, 160, y1 + 34 + rise - top);
     strip.pushSprite(0, top);
     tft.waitDMA();
   }
@@ -782,18 +904,23 @@ void playIntro(struct tm& now) {
   tft.fillScreen(TFT_BLACK);
   tft.setBrightness(200);
   delay(1200);
-  for (const char* line : INTRO) {
-    char text[80];
-    if (!strcmp(line, "%DAYS%")) snprintf(text, sizeof(text), "%ld %s разом", daysTogether, plural(daysTogether, "день", "дні", "днів"));
-    else snprintf(text, sizeof(text), "%s", line);
+  for (const Intro& page : INTRO) {
+    char line1[80];
+    snprintf(line1, sizeof(line1), "%s", page.text);
+    char* line2 = strchr(line1, '\n');                           // cut the text at \n
+    if (line2) *line2++ = 0;
+    else line2 = line1 + strlen(line1);
     strip.setFont(&bigFont);
-    if (strip.textWidth(text) > 312) strip.setFont(&ukFont);     // too long: the smaller font
-    for (uint32_t t0 = millis(); millis() - t0 < 900; )  introLine(text, (millis() - t0) / 900.0f);
-    introLine(text, 1);
-    delay(2000);
-    for (uint32_t t0 = millis(); millis() - t0 < 700; )  introLine(text, 1 - (millis() - t0) / 700.0f);
-    introLine(text, 0);
-    delay(350);
+    if (max(strip.textWidth(line1), strip.textWidth(line2)) > 312) strip.setFont(&ukFont);   // too long: the smaller font
+    for (uint32_t t0 = millis(); millis() - t0 < 800; ) {
+      float t = 1 - (millis() - t0) / 800.0f;
+      introPage(line1, line2, page.emoji, 1 - t * t * t);        // fast, then softly slower
+    }
+    introPage(line1, line2, page.emoji, 1);
+    delay(*line2 ? 2700 : 2000);
+    for (uint32_t t0 = millis(); millis() - t0 < 500; ) introPage(line1, line2, page.emoji, 1 - (millis() - t0) / 500.0f);
+    introPage(line1, line2, page.emoji, 0);
+    delay(250);
   }
   strip.setFont(&ukFont);                                        // bigFont disappears at the end of this function
 
@@ -825,27 +952,154 @@ void fadeLight(int from, int to) {
   for (int k = 1; k <= 12; k++) { tft.setBrightness(from + (to - from) * k / 12); delay(14); }
 }
 
-void showPhoto(int slot) {
-  char path[12];
-  photoPath(slot, path, sizeof(path));
-  fadeLight(dayLight, 0);
-  tft.fillScreen(rgb(bgC));
+// Sliding needs both photos in the memory, but a full photo takes 150 KB and we have about 50.
+// So while they move we use small copies, 128 x 96, and stretch them. When the photo stops, the sharp one is drawn.
+// The copies live in the memory of the heart and strip sprites, which are free while she looks at photos.
+const int TW = 128, TH = 96;
+uint16_t *thumbNow, *thumbOther;  // the photo on the screen, and the next one
+int viewId = -1;                  // the photo she is looking at, -1 = none
+
+// where a photo goes on a screen of 320x240: as big as possible, nothing cut off
+bool fitPhoto(const char* path, float& x, float& y, float& scale) {
   int w, h;
-  bool ok = jpegSize(path, w, h);
-  if (ok) {
-    float scale = min(320.0f / w, 240.0f / h);                   // as big as possible, nothing cut off
-    ok = tft.drawJpgFile(LittleFS, path, (320 - w * scale) / 2, (240 - h * scale) / 2, 320, 240, 0, 0, scale, scale);
+  if (!jpegSize(path, w, h)) return false;
+  scale = min(320.0f / w, 240.0f / h);
+  x = (320 - w * scale) / 2;
+  y = (240 - h * scale) / 2;
+  return true;
+}
+
+void makeThumb(int id, uint16_t* buf) {
+  char path[16];
+  float x, y, scale;
+  LGFX_Sprite small(&tft);
+  small.setBuffer(buf, TW, TH, 16);
+  small.fillSprite(TFT_BLACK);
+  photoPath(id, path, sizeof(path));
+  if (fitPhoto(path, x, y, scale)) jpgTo(small, path, x * 0.4f, y * 0.4f, scale * 0.4f);
+}
+
+// the dots at the top (the long one = this photo) and the x. pos can be between two photos while they slide
+void drawPhotoUI(LGFX_Sprite& g, int top, float pos, int n) {
+  if (n > 1) {
+    float gap = min(13.0f, 200.0f / n), longer = 16;
+    float width = (n - 1) * gap + longer, x = 160 - width / 2;
+    g.fillSmoothRoundRect(x - 10, 6 - top, width + 22, 17, 8, tft.color565(25, 20, 25));
+    for (int k = 0; k < n; k++) {
+      float near = clamp01(1 - fabsf(pos - k));                  // 1 = this photo, 0 = another one
+      float w = 5 + (longer - 3) * near;
+      uint8_t c = 125 + 130 * near;
+      g.fillSmoothRoundRect(x, 12 - top, w, 5, 2, tft.color565(c, c, c));
+      x += gap + (longer - 3) * near;
+    }
   }
+  g.fillSmoothCircle(298, 22 - top, 15, rgb(cardC));             // the x: back to the clock
+  g.drawWideLine(292, 16 - top, 304, 28 - top, 1.3f, TFT_WHITE);
+  g.drawWideLine(304, 16 - top, 292, 28 - top, 1.3f, TFT_WHITE);
+}
+
+// draw the sharp photo. The top 40 rows are made off-screen, so the dots and the x never blink
+void drawSharp(int id, int k, int n) {
+  char path[16];
+  float x, y, scale;
+  photoPath(id, path, sizeof(path));
+  bool ok = fitPhoto(path, x, y, scale);
+  if (ok) {
+    tft.setClipRect(0, STRIP_H, 320, 240 - STRIP_H);
+    ok = jpgTo(tft, path, x, y, scale);
+    tft.clearClipRect();
+  }
+  LGFX_Sprite head(&tft);
+  head.setBuffer(thumbOther, 320, STRIP_H, 16);                  // 25600 bytes: fits into both sprites
+  head.fillSprite(TFT_BLACK);
+  if (ok) jpgTo(head, path, x, y, scale);
+  drawPhotoUI(head, 0, k, n);
+  head.pushSprite(0, 0);
+  tft.waitDMA();
   if (!ok) {
     tft.setFont(&ukFont); tft.setTextSize(1); tft.setTextDatum(middle_center);
     tft.setTextColor(TFT_WHITE);
     tft.drawString("This photo can't be opened", 160, 120);
     tft.setFont(&fonts::Font0);
   }
-  tft.fillSmoothCircle(298, 22, 15, rgb(cardC));                 // the x: back to the clock
-  tft.drawWideLine(292, 16, 304, 28, 1.3f, TFT_WHITE);
-  tft.drawWideLine(304, 16, 292, 28, 1.3f, TFT_WHITE);
+}
+
+void openPhotos(int id) {
+  thumbNow = (uint16_t*)heart.getBuffer();
+  thumbOther = (uint16_t*)strip.getBuffer();
+  viewId = id;
+  fadeLight(dayLight, 0);
+  tft.fillScreen(TFT_BLACK);
+  drawSharp(id, findPhoto(id), photoCount);
+  makeThumb(id, thumbNow);
   fadeLight(0, dayLight);
+}
+
+// two pixels at once: a + (b - a) * t / 32, for red, green and blue together
+inline uint32_t mix565(uint32_t a, uint32_t b, uint32_t t) { return ((a * (32 - t) + b * t) >> 5) & 0x07E0F81F; }
+inline uint32_t spread(uint16_t c) { c = __builtin_bswap16(c); return (c | (uint32_t)c << 16) & 0x07E0F81F; }
+
+// one picture of the movement. off = how far the photo has moved (320 = gone), dir 1 = to the left, -1 = to the right
+void slideFrame(uint16_t* block[2], int dir, int off, bool hasOther, float pos, int n) {
+  const int ROWS = 8;
+  const uint32_t bg = 0;                                         // black
+  int fadeOld = off * 28 / 320, fadeNew = 20 - off * 20 / 320;   // the old one melts away, the new one appears
+  static uint32_t line[2][TW + 1];                               // one stretched row of each photo
+  tft.startWrite();
+  for (int top = 0; top < 240; top += ROWS) {
+    uint16_t* out = block[(top / ROWS) & 1];
+    for (int r = 0; r < ROWS; r++) {
+      int sy = (top + r) * (TH - 1) * 32 / 239, j = sy >> 5, fy = sy & 31;
+      for (int p = 0; p < 2; p++) {
+        if (p == 1 && !hasOther) { for (int i = 0; i <= TW; i++) line[1][i] = bg; continue; }
+        const uint16_t* a = (p ? thumbOther : thumbNow) + j * TW;
+        const uint16_t* b = j + 1 < TH ? a + TW : a;
+        int fade = p ? fadeNew : fadeOld;
+        for (int i = 0; i < TW; i++) line[p][i] = mix565(mix565(spread(a[i]), spread(b[i]), fy), bg, fade);
+        line[p][TW] = line[p][TW - 1];
+      }
+      uint16_t* o = out + r * 320;
+      for (int x = 0; x < 320; x++) {
+        int px = x + dir * off, p = 0;                           // which point of which photo is here?
+        if (px < 0 || px >= 320) { px -= dir * 320; p = 1; }
+        int sx = px * (TW - 1) * 32 / 319;
+        uint32_t c = mix565(line[p][sx >> 5], line[p][(sx >> 5) + 1], sx & 31);
+        o[x] = __builtin_bswap16((uint16_t)(c | c >> 16));
+      }
+    }
+    if (top < 40) {
+      LGFX_Sprite ui(&tft);
+      ui.setBuffer(out, 320, ROWS, 16);
+      drawPhotoUI(ui, top, pos, n);
+    }
+    tft.waitDMA();                                               // the previous block is sent: now send this one
+    tft.pushImageDMA(0, top, 320, ROWS, (const lgfx::swap565_t*)out);
+  }
+  tft.waitDMA();
+  tft.endWrite();
+}
+
+// go from photo k to photo "to". to = -1: there is nothing there, so just a little bounce
+void turnPhoto(int k, int to, int dir) {
+  int n = photoCount;
+  int id = to >= 0 && to < n ? photoIds[to] : -1;
+  uint16_t* block[2];
+  for (auto& b : block) b = (uint16_t*)heap_caps_malloc(320 * 8 * 2, MALLOC_CAP_DMA);
+  if (id >= 0) makeThumb(id, thumbOther);
+  if (block[0] && block[1]) {
+    int total = id >= 0 ? 420 : 320, frames = 0;
+    for (uint32_t t0 = millis(); ; frames++) {
+      float t = clamp01((millis() - t0) / (float)total);
+      float e = 1 - (1 - t) * (1 - t) * (1 - t);                 // fast at first, stops softly
+      if (id >= 0) slideFrame(block, dir, 320 * e, true, lerpf(k, to, e), n);
+      else slideFrame(block, dir, 46 * sinf(t * PI), false, k, n);
+      if (t >= 1) break;
+    }
+    Serial.printf("slide: %d frames\n", frames);
+  } else tft.fillScreen(TFT_BLACK);                              // no memory for the movement: just change the photo
+  free(block[0]); free(block[1]);
+  if (id >= 0) { uint16_t* sw = thumbNow; thumbNow = thumbOther; thumbOther = sw; viewId = id; k = to; }
+  drawSharp(viewId, k, n);
 }
 
 // Connect to Wi-Fi. We keep our OWN copy of the name and password, so a power cut never erases them.
@@ -905,8 +1159,7 @@ void setup() {
   configTzTime(tz.c_str(), "pool.ntp.org", "time.google.com");
 
   storageOK = LittleFS.begin(true);            // photo storage (prepared by itself the first time)
-  photoCount = prefs.getInt("pn", 0);
-  photoNext = prefs.getInt("pnext", 0);
+  loadPhotoList();
   introNow = prefs.getBool("intro", false);    // Ihor sent /gift: play the opening after this start
 
   // then the heart and the sprites, from the memory that is left
@@ -935,11 +1188,10 @@ void loop() {
   static bool redraw = true;
   static uint32_t animStart = 0, openedAt = 0;
   static float animFrom = 0;
-  static int photoK = -1;                   // the photo she is looking at (0 = newest), -1 = none
   static uint32_t photoAt = 0, photoSince = 0;
 
   // ----- the opening -----
-  if (introNow && !isOpen && photoK < 0) {
+  if (introNow && !isOpen && viewId < 0) {
     playIntro(now);
     introNow = false;
     prefs.putBool("intro", false);          // only once
@@ -972,41 +1224,51 @@ void loop() {
     return;                                 // read the time again with the new zone
   }
 
-  // ----- finger: a short tap, or a long hold -----
+  // ----- finger: a short tap, a long hold, or a swipe -----
   static uint32_t lastTap = 0, lastTouch = 0, downAt = 0;
   static int32_t downX = 0;
-  static bool down = false, held = false;
+  static bool down = false, held = false, swiped = false;
+  static int far = 0;
   int32_t tx, ty;
+  int swipe = 0;                            // 1 = finger moved left, -1 = right
   bool close = false, tap = false, hold = false;
   if (tft.getTouch(&tx, &ty)) {
     lastTouch = millis();
-    if (!down) { down = true; held = false; downAt = millis(); downX = tx; Serial.printf("touch at x=%d y=%d\n", (int)tx, (int)ty); }
-    if (!held && millis() - downAt > 600) { held = true; hold = true; }
+    if (!down) { down = true; held = swiped = false; far = 0; downAt = millis(); downX = tx; Serial.printf("touch at x=%d y=%d\n", (int)tx, (int)ty); }
+    if (viewId >= 0 && !held && !swiped) {                      // swipes work on photos
+      if (abs(tx - downX) > 40) far++; else far = 0;
+      if (far >= 2) { swiped = true; swipe = tx < downX ? 1 : -1; }   // twice in a row, so it's not a wrong reading
+    }
+    if (viewId < 0 && !held && millis() - downAt > 600) { held = true; hold = true; }
   } else if (down && millis() - lastTouch > 60) {               // finger lifted
     down = false;
-    if (!held) tap = true;
+    if (!held && !swiped) tap = true;
   }
-  if (hold && (isOpen || photoK >= 0 || photoCount == 0)) { hold = false; tap = true; }   // nothing to hold for here
+  if (hold && (isOpen || photoCount == 0)) { hold = false; tap = true; }   // nothing to hold for here
 
   // ----- photos -----
-  if (photoK >= 0) {
-    if ((tap && downX > 250) || millis() - photoSince > 300000 || photoCount == 0) {      // the x, or 5 minutes
-      photoK = -1;
+  if (viewId >= 0) {
+    int k = findPhoto(viewId), n = photoCount;
+    if (tap || swipe) photoSince = millis();
+    if ((tap && downX > 250) || k < 0 || millis() - photoSince > 300000) {      // the x, removed by Ihor, or 5 minutes
+      viewId = -1;
       fadeLight(dayLight, 0);
+      drawHeart(0, lerpf(1.0f, 0.36f, openE));                  // the photos used the heart's memory: draw it again
       drawScreen();
       fadeLight(0, dayLight);
       openedAt = millis();
       redraw = true;
-    } else if (tap || millis() - photoAt > 10000) {             // next one: a tap, or by itself after 10 s
-      if (photoCount > 1 || tap) { photoK = (photoK + 1) % photoCount; showPhoto(newestPhoto(photoK)); }
-      photoAt = millis();
+      return;
     }
-    delay(5);
+    if (swipe) turnPhoto(k, k + swipe >= 0 && k + swipe < n ? k + swipe : -1, swipe);
+    else if (n > 1 && (tap || millis() - photoAt > 12000)) turnPhoto(k, (k + 1) % n, 1);   // a tap, or by itself after 12 s
+    else { delay(5); return; }
+    photoAt = millis();
+    if (!tft.getTouch(&tx, &ty)) down = false;                  // finger lifted while the photo was moving
     return;
   }
   if (hold) {
-    photoK = 0;
-    showPhoto(newestPhoto(0));
+    openPhotos(photoIds[0]);
     photoAt = photoSince = millis();
     return;
   }
@@ -1019,15 +1281,13 @@ void loop() {
       if (openE < 1) { }                                        // still opening: ignore
       else if (pageNext < pageLen) { pageStart = pageNext; loadPage(); redraw = true; }   // the rest of a long message
       else if (pagePhoto >= 0) {                                // "See photo"
-        int slot = pagePhoto;
-        photoK = 0;
-        for (int k = 0; k < photoCount; k++) if (newestPhoto(k) == slot) photoK = k;
-        memmove(queue[qPos], queue[qPos] + 2, sizeof(queue[0]) - 2);   // seen: now it is a normal message
+        int id = pagePhoto;
+        char* text = strchr(queue[qPos], PHOTO_END);            // seen: from now on it is a normal message
+        if (text) memmove(queue[qPos], text + 1, strlen(text + 1) + 1);
         saveQueue();
         loadPage();
-        showPhoto(newestPhoto(photoK));
-        photoAt = photoSince = millis();
-        return;
+        redraw = true;
+        if (findPhoto(id) >= 0) { openPhotos(id); photoAt = photoSince = millis(); return; }
       }
       else if (hasNext) { qPos++; pageStart = 0; loadPage(); redraw = true; }             // the next message
       else if (downX > 160) {                                   // the heart button (right half)
