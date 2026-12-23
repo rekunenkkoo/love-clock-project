@@ -94,6 +94,15 @@ public:
 
 LGFX tft;  // our screen object
 
+// Where is the finger? This touchscreen reports y upside down and squeezed (top = 133, bottom = 0),
+// and x a little to the left. The numbers come from real touches on buttons whose places we know.
+bool readTouch(int32_t& x, int32_t& y) {
+  if (!tft.getTouch(&x, &y)) return false;
+  x = constrain((long)(26 + x * 0.96f), 0L, 319L);
+  y = constrain((long)(242 - y * 1.82f), 0L, 239L);
+  return true;
+}
+
 void showMsg(const char* line1, const char* line2) {
   tft.fillScreen(TFT_BLACK);
   tft.setTextDatum(middle_center);
@@ -709,6 +718,7 @@ void startRain(int seconds) {
 
 void moveRain(float dt) {
   if (!raining) return;
+  if (dt > 0.1f) dt = 0.1f;
   bool any = false, more = (int32_t)(rainUntil - millis()) > 0;
   for (int k = 0; k < DROPS; k++) {
     dropY[k] += dropV[k] * dt;
@@ -732,8 +742,231 @@ void drawRain(int top) {
   }
 }
 
+// ---------- settings: she swipes down to open them ----------
+const int P_TILES = 0, P_TIMER = 1, P_WATCH = 2, P_LIGHT = 3, P_WIFI = 4;
+int setPage = P_TILES;
+bool setOpen = false;             // open (or opening)
+float setE = 0;                   // 0 = hidden above the screen, 1 = covers the whole screen
+bool timerRun = false, watchRun = false, alertOn = false, wifiSure = false;
+int timerMin = 5;                 // the timer is set to this many minutes
+int32_t timerLeft = 5 * 60000;    // milliseconds left while it is paused
+uint32_t timerDue = 0, watchStart = 0, watchSum = 0;
+int dayLight = 200;               // screen brightness right now
+int lightUser = 0;                // 0 = automatic, otherwise the brightness she chose
+bool fingerDown = false;          // for the buttons: is a finger on the screen, and where did it land?
+int32_t fingerX = 0, fingerY = 0;
+
+int32_t timerNow() {
+  if (!timerRun) return timerLeft;
+  int32_t left = timerDue - millis();
+  return left > 0 ? left : 0;
+}
+uint32_t watchNow() { return watchSum + (watchRun ? millis() - watchStart : 0); }
+
+// milliseconds -> "04:59" (minutes can go over 59)
+void minSec(uint32_t ms, char* out, size_t size) { snprintf(out, size, "%02u:%02u", (unsigned)(ms / 60000), (unsigned)(ms / 1000 % 60)); }
+
+// Is the finger inside this rectangle?
+bool inside(int x, int y, int w, int h) { return fingerX >= x && fingerX < x + w && fingerY >= y && fingerY < y + h; }
+
+// Warsaw's difference from UTC in seconds: summer time is from the last Sunday of March to the last one of October
+long warsawOffset() {
+  time_t t = time(nullptr);
+  struct tm g;
+  gmtime_r(&t, &g);
+  int month = g.tm_mon + 1;
+  bool summer = month > 3 && month < 10;
+  if (month == 3 || month == 10) {
+    int lastSunday = 31 - (g.tm_wday + 31 - g.tm_mday) % 7;
+    bool after = g.tm_mday > lastSunday || (g.tm_mday == lastSunday && g.tm_hour >= 1);
+    summer = month == 3 ? after : !after;
+  }
+  return summer ? 7200 : 3600;
+}
+
+// the other city: in Lviv she sees Warsaw, in Warsaw she sees Lviv
+void otherCity(const char*& name, char* out, size_t size) {
+  long offset = warsawOffset();
+  name = "Warsaw";
+  if (clockOffset() == offset) { name = "Lviv"; offset += 3600; }
+  time_t t = time(nullptr) + offset;
+  struct tm c;
+  gmtime_r(&t, &c);
+  strftime(out, size, "%H:%M", &c);
+}
+
+// small pictures, about 28x28, around the point (x, y). bg = the colour behind them
+void icon(int kind, int x, int y, uint16_t c, uint16_t bg) {
+  switch (kind) {
+    case 0:                                                      // photos: a frame with a sun and mountains
+      strip.fillSmoothRoundRect(x - 14, y - 11, 28, 22, 4, c);
+      strip.fillSmoothRoundRect(x - 12, y - 9, 24, 18, 3, bg);
+      strip.fillSmoothCircle(x - 6, y - 4, 2, c);
+      strip.fillTriangle(x - 10, y + 7, x - 4, y, x + 2, y + 7, c);
+      strip.fillTriangle(x - 3, y + 7, x + 4, y - 4, x + 11, y + 7, c);
+      break;
+    case 1:                                                      // timer: hourglass
+      strip.drawWideLine(x - 8, y - 12, x + 8, y - 12, 1.2f, c);
+      strip.drawWideLine(x - 8, y + 12, x + 8, y + 12, 1.2f, c);
+      strip.fillTriangle(x - 7, y - 10, x + 7, y - 10, x, y, c);
+      strip.fillTriangle(x - 7, y + 10, x + 7, y + 10, x, y, c);
+      break;
+    case 2:                                                      // stopwatch
+      strip.drawWideLine(x - 3, y - 13, x + 3, y - 13, 1.2f, c);
+      strip.drawWideLine(x, y - 13, x, y - 9, 1.2f, c);
+      strip.fillSmoothCircle(x, y + 2, 11, c);
+      strip.fillSmoothCircle(x, y + 2, 9, bg);
+      strip.drawWideLine(x, y + 2, x, y - 4, 1.0f, c);
+      break;
+    case 3:                                                      // brightness: sun
+      strip.fillSmoothCircle(x, y, 6, c);
+      for (int k = 0; k < 8; k++) {
+        float a = k * PI / 4;
+        strip.drawWideLine(x + 9.5f * cosf(a), y + 9.5f * sinf(a), x + 13 * cosf(a), y + 13 * sinf(a), 1.0f, c);
+      }
+      break;
+    case 4:                                                      // the other city: globe
+      strip.fillSmoothCircle(x, y, 12, c);
+      strip.fillSmoothCircle(x, y, 10, bg);
+      strip.drawEllipse(x, y, 5, 11, c);
+      strip.drawFastVLine(x, y - 11, 22, c);
+      strip.drawFastHLine(x - 11, y, 22, c);
+      strip.drawFastHLine(x - 9, y - 5, 19, c);
+      strip.drawFastHLine(x - 9, y + 5, 19, c);
+      break;
+    case 5:                                                      // Wi-Fi
+      for (int r = 17; r >= 7; r -= 5) strip.fillArc(x, y + 9, r, r - 2, 225, 315, c);
+      strip.fillSmoothCircle(x, y + 8, 2, c);
+      break;
+  }
+}
+
+void label(const char* text, int x, int y, uint16_t c) {
+  strip.setTextColor(c);
+  strip.drawString(text, x, y);
+}
+
+// strong = the main button of the page. A button gets lighter while the finger is on it
+void button(const char* text, int x, int y, int w, int h, bool strong, int oy) {
+  bool press = fingerDown && inside(x, y, w, h);
+  strip.fillSmoothRoundRect(x, y + oy, w, h, 16, blend(strong ? topC : btnC, WHITE_C, press ? 0.35f : 0));
+  label(text, x + w / 2, y + h / 2 + oy, strong ? rgb(bgC) : TFT_WHITE);
+}
+
+// big digits, each in its own place, so that they don't jump from side to side
+void bigDigits(const char* text, int cx, int y, float scale) {
+  float width = 0;
+  for (const char* p = text; *p; p++) width += (*p == ':' || *p == '.' ? 13 : 28) * scale;
+  float x = cx - width / 2;
+  strip.setFont(&fonts::Orbitron_Light_32);
+  strip.setTextSize(scale);
+  strip.setTextColor(TFT_WHITE);
+  for (const char* p = text; *p; p++) {
+    float w = (*p == ':' || *p == '.' ? 13 : 28) * scale;
+    char one[2] = {*p, 0};
+    strip.drawString(one, x + w / 2, y);
+    x += w;
+  }
+  strip.setFont(&ukFont);
+  strip.setTextSize(1);
+}
+
+// oy = where the top of the settings is, seen from this strip
+void drawSettings(int oy) {
+  uint16_t bg = rgb(bgC), card = rgb(cardC), white = TFT_WHITE, soft = blend(topC, WHITE_C, 0.3f);
+  char t[40];
+  strip.fillRect(0, oy, 320, 240, bg);
+  strip.setFont(&ukFont);
+  strip.setTextSize(1);
+  strip.setTextDatum(middle_center);
+
+  if (setPage == P_TILES) {
+    label("Settings", 160, 15 + oy, white);
+    strip.drawWideLine(293, 9 + oy, 304, 20 + oy, 1.2f, soft);   // the x
+    strip.drawWideLine(304, 9 + oy, 293, 20 + oy, 1.2f, soft);
+    const char* city;
+    char cityTime[8];
+    otherCity(city, cityTime, sizeof(cityTime));
+    const char* names[6] = {"Photos", "Timer", "Stopwatch", "Brightness", city, "Wi-Fi"};
+    for (int k = 0; k < 6; k++) {
+      int x = 6 + k % 3 * 104, y = 32 + k / 3 * 98;
+      if (y + oy > STRIP_H || y + 90 + oy < 0) continue;         // not in this strip
+      bool on = (k == 1 && timerRun) || (k == 2 && watchRun);    // working right now
+      bool press = fingerDown && inside(x, y, 100, 90);
+      uint16_t back = blend(on ? topC : cardC, WHITE_C, press ? 0.25f : 0);
+      strip.fillSmoothRoundRect(x, y + oy, 100, 90, 16, back);
+      icon(k, x + 50, y + 24 + oy, on ? bg : soft, back);
+      label(names[k], x + 50, y + 54 + oy, on ? bg : white);
+      if (k == 0) snprintf(t, sizeof(t), photoCount ? "%d" : "none yet", (int)photoCount);
+      if (k == 1) { if (timerRun || timerLeft != timerMin * 60000) minSec(timerNow() + 999, t, sizeof(t)); else snprintf(t, sizeof(t), "%d min", timerMin); }
+      if (k == 2) minSec(watchNow(), t, sizeof(t));
+      if (k == 3) { if (lightUser) snprintf(t, sizeof(t), "%d%%", lightUser * 100 / 255); else snprintf(t, sizeof(t), "Auto"); }
+      if (k == 4) snprintf(t, sizeof(t), "%s", cityTime);
+      if (k == 5) snprintf(t, sizeof(t), "%s", WiFi.status() == WL_CONNECTED ? "Online" : "Offline");
+      label(t, x + 50, y + 75 + oy, on ? bg : soft);
+    }
+  } else {
+    if (!alertOn) {
+      strip.drawWideLine(16, 20 + oy, 9, 27 + oy, 1.4f, soft);     // back
+      strip.drawWideLine(9, 27 + oy, 16, 34 + oy, 1.4f, soft);
+      label("Back", 45, 27 + oy, soft);
+    }
+    const char* titles[] = {"", "Timer", "Stopwatch", "Brightness", "Wi-Fi"};
+    label(alertOn ? "Time's up!" : titles[setPage], 170, 27 + oy, white);
+  }
+
+  if (setPage == P_TIMER) {
+    minSec(timerNow() + (timerNow() ? 999 : 0), t, sizeof(t));
+    bigDigits(t, 160, 103 + oy, strlen(t) > 5 ? 1.15f : 1.35f);
+    if (alertOn) button("OK", 10, 168, 300, 56, true, oy);
+    else {
+      button("", 8, 74, 56, 58, false, oy);
+      button("", 256, 74, 56, 58, false, oy);
+      strip.drawWideLine(27, 103 + oy, 45, 103 + oy, 1.6f, white);     // -
+      strip.drawWideLine(275, 103 + oy, 293, 103 + oy, 1.6f, white);   // +
+      strip.drawWideLine(284, 94 + oy, 284, 112 + oy, 1.6f, white);
+      button(timerRun ? "Pause" : "Start", 10, 168, 145, 56, true, oy);
+      button("Reset", 165, 168, 145, 56, false, oy);
+    }
+  }
+  if (setPage == P_WATCH) {
+    uint32_t ms = watchNow();
+    if (ms < 3600000) snprintf(t, sizeof(t), "%02u:%02u.%u", (unsigned)(ms / 60000), (unsigned)(ms / 1000 % 60), (unsigned)(ms / 100 % 10));
+    else snprintf(t, sizeof(t), "%u:%02u:%02u", (unsigned)(ms / 3600000), (unsigned)(ms / 60000 % 60), (unsigned)(ms / 1000 % 60));
+    bigDigits(t, 160, 103 + oy, 1.5f);
+    button(watchRun ? "Stop" : "Start", 10, 168, 145, 56, true, oy);
+    button("Reset", 165, 168, 145, 56, false, oy);
+  }
+  if (setPage == P_LIGHT) {
+    int w = 60 + (dayLight - 20) * 228 / 235;
+    strip.fillSmoothRoundRect(16, 64 + oy, 288, 62, 18, card);
+    strip.fillSmoothRoundRect(16, 64 + oy, w < 60 ? 60 : w, 62, 18, rgb(topC));
+    icon(3, 44, 95 + oy, bg, rgb(topC));
+    snprintf(t, sizeof(t), "%d%%", dayLight * 100 / 255);
+    label(t, 160, 146 + oy, white);
+    button("Auto: dimmer at night", 10, 168, 300, 56, lightUser == 0, oy);
+  }
+  if (setPage == P_WIFI) {
+    bool online = WiFi.status() == WL_CONNECTED;
+    snprintf(t, sizeof(t), "%s", online ? WiFi.SSID().c_str() : "Not connected");
+    label(t, 160, 78 + oy, white);
+    int power = WiFi.RSSI();
+    label(!online ? "Trying again by itself..." : power > -60 ? "Strong signal" : power > -75 ? "Good signal" : "Weak signal", 160, 104 + oy, soft);
+    label(wifiSure ? "It restarts, then use your phone" : "", 160, 142 + oy, white);
+    button(wifiSure ? "Yes, change Wi-Fi" : "Change Wi-Fi", 10, 168, 300, 56, wifiSure, oy);
+  }
+  strip.fillSmoothRoundRect(136, 232 + oy, 48, 4, 2, soft);      // pull here to close
+}
+
 // draw the part of the screen that starts at row "top"
 void drawStrip(int top) {
+  if (setE >= 1) {                                    // only the settings are visible
+    drawSettings(-top);
+    if (alertOn) drawRain(top);
+    strip.pushSprite(0, top);
+    tft.waitDMA();
+    return;
+  }
   float e = openE;
   uint16_t bg = rgb(bgC);
   strip.fillSprite(bg);
@@ -747,6 +980,19 @@ void drawStrip(int top) {
     strip.setTextColor(blend(bgC, WHITE_C, a));
     strip.drawString(dateStr, 160, 190 - top);
     strip.drawString(daysStr, 160, 213 - top);
+  }
+
+  if (e < 0.2f && uiA >= 1) {
+    strip.fillSmoothRoundRect(136, 3 - top, 48, 4, 2, blend(bgC, WHITE_C, 0.35f));   // pull down here
+    if (timerRun || watchRun) {                       // the timer or the stopwatch is working: a small label
+      char t[12];
+      minSec(timerRun ? timerNow() + 999 : watchNow(), t, sizeof(t));
+      strip.fillSmoothRoundRect(10, 14 - top, 76, 28, 14, rgb(cardC));
+      strip.setFont(&ukFont);
+      strip.setTextSize(1);
+      strip.setTextColor(TFT_WHITE);
+      strip.drawString(t, 48, 28 - top);
+    }
   }
 
   if ((qCount > 0 && uiA >= 1) || e > 0) {                          // small bubble that grows into the card
@@ -803,6 +1049,7 @@ void drawStrip(int top) {
 
   heart.pushSprite(&strip, (int)lerpf(160, 35, e) - HW / 2, (int)lerpf(66, 28, e) - HH / 2 - top, bg);
   if (e >= 0.5f) drawRain(top);                       // in front of the card
+  if (setE > 0) drawSettings((int)((setE - 1) * 240) - top);     // the settings slide over everything
   strip.pushSprite(0, top);
   tft.waitDMA();      // it is sent in the background: wait, or the next strip would overwrite it
 }
@@ -946,8 +1193,6 @@ void playIntro(struct tm& now) {
 }
 
 // ---------- looking at photos ----------
-int dayLight = 200;               // screen brightness right now (depends on the hour)
-
 void fadeLight(int from, int to) {
   for (int k = 1; k <= 12; k++) { tft.setBrightness(from + (to - from) * k / 12); delay(14); }
 }
@@ -1102,13 +1347,83 @@ void turnPhoto(int k, int to, int dir) {
   drawSharp(viewId, k, n);
 }
 
+// ---------- settings: what the finger does ----------
+float setFrom = 0;
+uint32_t setAt = 0;
+
+void showSettings(bool open) {
+  setOpen = open;
+  setFrom = setE;
+  setAt = millis();
+  if (open) { setPage = P_TILES; raining = false; }
+  wifiSure = false;
+}
+
+void setTimerMinutes(int m) {
+  int old = timerMin;
+  timerMin = constrain(m, 1, 180);
+  if (timerRun) {                                                // while it runs, + and - change the time that is left
+    timerDue += (timerMin - old) * 60000;
+    if ((int32_t)(timerDue - millis()) < 1000) timerDue = millis() + 1000;
+  } else timerLeft = timerMin * 60000;
+}
+
+void setLight(int light) {
+  dayLight = light;
+  tft.setBrightness(light);
+}
+
+// automatic brightness: 200 in the day, 60 at night, and an hour of slow change between them
+int autoLight(int minuteOfDay) {
+  if (minuteOfDay >= 1320 || minuteOfDay < 360) return 60;                  // night: 22:00-6:00
+  if (minuteOfDay >= 1260) return map(minuteOfDay, 1260, 1320, 200, 60);    // 21:00-22:00: slowly down
+  if (minuteOfDay < 420)   return map(minuteOfDay, 360, 420, 60, 200);      // 6:00-7:00: slowly up
+  return 200;
+}
+
+// a tap at fingerX, fingerY. Returns true if she wants to see the photos
+bool settingsTap(int minuteOfDay) {
+  if (setPage == P_TILES) {
+    if (fingerY < 30) { if (fingerX > 260) showSettings(false); return false; }
+    int k = constrain(fingerX * 3 / 320, 0, 2) + (fingerY < 126 ? 0 : 3);
+    if (k == 0) return photoCount > 0;
+    if (k == 1) setPage = P_TIMER;
+    if (k == 2) setPage = P_WATCH;
+    if (k == 3) setPage = P_LIGHT;
+    if (k == 5) setPage = P_WIFI;
+    return false;
+  }
+  if (fingerY < 48 && fingerX < 130) { setPage = P_TILES; wifiSure = false; return false; }     // Back
+  bool left = fingerX < 160, bottom = fingerY >= 156;
+  if (setPage == P_TIMER) {
+    if (!bottom) { if (fingerX < 80) setTimerMinutes(timerMin - 1); if (fingerX > 240) setTimerMinutes(timerMin + 1); }
+    else if (!left) { timerRun = false; timerLeft = timerMin * 60000; }     // Reset
+    else if (timerRun) { timerLeft = timerNow(); timerRun = false; }        // Pause
+    else { timerDue = millis() + timerLeft; timerRun = true; }              // Start
+  } else if (setPage == P_WATCH && bottom) {
+    if (!left) { watchSum = 0; watchStart = millis(); }                     // Reset
+    else if (watchRun) { watchSum = watchNow(); watchRun = false; }         // Stop
+    else { watchStart = millis(); watchRun = true; }                        // Start
+  } else if (setPage == P_LIGHT && bottom) {
+    lightUser = lightUser ? 0 : dayLight;
+    prefs.putInt("light", lightUser);
+    if (!lightUser) setLight(autoLight(minuteOfDay));
+  } else if (setPage == P_WIFI && bottom) {
+    if (!wifiSure) wifiSure = true;
+    else { prefs.putBool("portal", true); delay(100); ESP.restart(); }      // connectWifi() opens the setup page
+  }
+  return false;
+}
+
 // Connect to Wi-Fi. We keep our OWN copy of the name and password, so a power cut never erases them.
 void connectWifi() {
   String ssid = prefs.getString("ssid", "");
   String pass = prefs.getString("pass", "");
   bool ok = false;
+  bool portal = prefs.getBool("portal", false);   // she pressed "Change Wi-Fi" in the settings
+  if (portal) prefs.putBool("portal", false);
 
-  if (ssid.length()) {                         // we know a network: keep trying for up to 10 minutes
+  if (ssid.length() && !portal) {                         // we know a network: keep trying for up to 10 minutes
     showMsg("Connecting to Wi-Fi...", "Hold screen for setup");
     WiFi.mode(WIFI_STA);
     uint32_t started = millis(), lastTry = 0, heldSince = 0;
@@ -1160,6 +1475,7 @@ void setup() {
 
   storageOK = LittleFS.begin(true);            // photo storage (prepared by itself the first time)
   loadPhotoList();
+  lightUser = prefs.getInt("light", 0);
   introNow = prefs.getBool("intro", false);    // Ihor sent /gift: play the opening after this start
 
   // then the heart and the sprites, from the memory that is left
@@ -1188,10 +1504,10 @@ void loop() {
   static bool redraw = true;
   static uint32_t animStart = 0, openedAt = 0;
   static float animFrom = 0;
-  static uint32_t photoAt = 0, photoSince = 0;
+  static uint32_t photoAt = 0, photoSince = 0, alertAt = 0;
 
   // ----- the opening -----
-  if (introNow && !isOpen && viewId < 0) {
+  if (introNow && !isOpen && viewId < 0 && !setOpen && setE <= 0) {
     playIntro(now);
     introNow = false;
     prefs.putBool("intro", false);          // only once
@@ -1224,26 +1540,58 @@ void loop() {
     return;                                 // read the time again with the new zone
   }
 
+  // ----- the timer ends: wherever she is, show it -----
+  if (timerRun && timerNow() == 0) {
+    timerRun = false;
+    timerLeft = 0;
+    if (viewId >= 0) { viewId = -1; drawHeart(0, lerpf(1.0f, 0.36f, openE)); }
+    showSettings(true);
+    setE = setFrom = 1;
+    setPage = P_TIMER;
+    alertOn = true;
+    alertAt = millis();
+    startRain(60);
+    redraw = true;
+  }
+
   // ----- finger: a short tap, a long hold, or a swipe -----
   static uint32_t lastTap = 0, lastTouch = 0, downAt = 0;
-  static int32_t downX = 0;
+  static int32_t downX = 0, downY = 0;
   static bool down = false, held = false, swiped = false;
   static int far = 0;
   int32_t tx, ty;
   int swipe = 0;                            // 1 = finger moved left, -1 = right
+  int pull = 0;                             // 1 = finger moved down, -1 = up
+  bool settings = setOpen || setE > 0;
   bool close = false, tap = false, hold = false;
-  if (tft.getTouch(&tx, &ty)) {
+  if (readTouch(tx, ty)) {
     lastTouch = millis();
-    if (!down) { down = true; held = swiped = false; far = 0; downAt = millis(); downX = tx; Serial.printf("touch at x=%d y=%d\n", (int)tx, (int)ty); }
+    if (!down) { down = true; held = swiped = false; far = 0; downAt = millis(); downX = fingerX = tx; downY = fingerY = ty; if (settings) redraw = true; }
+    if (millis() - downAt < 30) { downX = fingerX = tx; downY = fingerY = ty; }   // the very first reading can be wrong
     if (viewId >= 0 && !held && !swiped) {                      // swipes work on photos
       if (abs(tx - downX) > 40) far++; else far = 0;
       if (far >= 2) { swiped = true; swipe = tx < downX ? 1 : -1; }   // twice in a row, so it's not a wrong reading
     }
-    if (viewId < 0 && !held && millis() - downAt > 600) { held = true; hold = true; }
+    bool slider = setPage == P_LIGHT && settings && downY > 56 && downY < 134;    // here the finger moves the slider
+    if (viewId < 0 && !isOpen && !swiped && !held && !slider) {                    // up and down: the settings
+      int dy = ty - downY;
+      if (abs(dy) > 45 && abs(dy) > abs(tx - downX)) far++; else far = 0;
+      if (far >= 2) { swiped = true; pull = dy > 0 ? 1 : -1; }
+    }
+    if (slider && setE >= 1) {
+      lightUser = constrain((tx - 46) * 235 / 228 + 20, 20, 255);
+      if (abs(lightUser - dayLight) > 2) { setLight(lightUser); redraw = true; }
+    }
+    fingerDown = !swiped;
+    if (!settings && !swiped && abs(ty - downY) < 30 && viewId < 0 && !held && millis() - downAt > 600) { held = true; hold = true; }
   } else if (down && millis() - lastTouch > 60) {               // finger lifted
-    down = false;
+    down = fingerDown = false;
+    Serial.printf("touch at x=%d y=%d\n", (int)downX, (int)downY);
     if (!held && !swiped) tap = true;
+    if (settings) redraw = true;
+    if (settings && setPage == P_LIGHT && lightUser) prefs.putInt("light", lightUser);   // remember her choice
   }
+  if (pull == 1 && !settings) { showSettings(true); settings = true; }
   if (hold && (isOpen || photoCount == 0)) { hold = false; tap = true; }   // nothing to hold for here
 
   // ----- photos -----
@@ -1264,7 +1612,7 @@ void loop() {
     else if (n > 1 && (tap || millis() - photoAt > 12000)) turnPhoto(k, (k + 1) % n, 1);   // a tap, or by itself after 12 s
     else { delay(5); return; }
     photoAt = millis();
-    if (!tft.getTouch(&tx, &ty)) down = false;                  // finger lifted while the photo was moving
+    if (!readTouch(tx, ty)) down = false;                  // finger lifted while the photo was moving
     return;
   }
   if (hold) {
@@ -1274,7 +1622,7 @@ void loop() {
   }
 
   // ----- taps -----
-  if (tap) {
+  if (tap && !settings) {
     lastTap = millis();
     if (isOpen) {
       openedAt = millis();
@@ -1323,14 +1671,64 @@ void loop() {
     lastMinute = minuteOfDay;
     updatePalette(minuteOfDay);
     updateTexts(now);
-    int light = 200;                                                                 // day
-    if (minuteOfDay >= 1320 || minuteOfDay < 360) light = 60;                        // night: 22:00-6:00
-    else if (minuteOfDay >= 1260) light = map(minuteOfDay, 1260, 1320, 200, 60);     // 21:00-22:00: slowly down
-    else if (minuteOfDay < 420)   light = map(minuteOfDay, 360, 420, 60, 200);       // 6:00-7:00: slowly up
-    dayLight = light;
-    tft.setBrightness(light);
-    if (specialToday && !isOpen && minuteOfDay % 5 == 0) startRain(10);      // special day: hearts every 5 minutes
+    setLight(lightUser ? lightUser : autoLight(minuteOfDay));
+    if (specialToday && !isOpen && !settings && minuteOfDay % 5 == 0) startRain(10);      // special day: hearts every 5 minutes
     redraw = true;
+  }
+
+  // ----- settings -----
+  static uint32_t rainAt = 0, usedAt = 0, stepAt = 0, tick = 0;
+  if (settings) {
+    uint32_t ms = millis();
+    if (down || tap || pull) usedAt = ms;
+    if (pull == 1) usedAt = ms;
+    if (alertOn) {                                              // time's up: the light pulses and hearts fall
+      tft.setBrightness(150 + 100 * sinf((ms - alertAt) * 0.006f));
+      moveRain((ms - rainAt) / 1000.0f);
+      rainAt = ms;
+      redraw = true;
+      if (tap || pull || ms - alertAt > 60000) {
+        alertOn = raining = false;
+        timerLeft = timerMin * 60000;
+        setLight(dayLight);
+        showSettings(false);
+        setPage = P_TIMER;                                      // keep this page while it slides away
+      }
+    } else if (tap && setOpen && setE >= 1) {
+      if (settingsTap(minuteOfDay)) {                           // the Photos tile
+        openPhotos(photoIds[0]);
+        photoAt = photoSince = millis();
+        return;
+      }
+      redraw = true;
+    } else if (pull == -1 && setOpen) {
+      int page = setPage;
+      showSettings(false);
+      setPage = page;
+    }
+    // holding + or - on the timer page: faster and faster
+    if (down && !swiped && setPage == P_TIMER && setE >= 1 && !alertOn && fingerY > 60 && fingerY < 150 && (fingerX < 80 || fingerX > 240)
+        && ms - downAt > 500 && ms - stepAt > 130) {
+      stepAt = ms;
+      held = true;                                              // so lifting the finger is not one more tap
+      int step = ms - downAt > 2500 ? 5 : 1;
+      setTimerMinutes(timerMin + (fingerX < 80 ? -step : step));
+      redraw = true;
+    }
+    if (setOpen && !alertOn && ms - usedAt > 120000 && setPage != P_WATCH && setPage != P_TIMER) showSettings(false);   // forgotten
+
+    float target = setOpen ? 1 : 0;
+    if (setE != target) {
+      float t = clamp01((ms - setAt) / 380.0f);
+      setE = t >= 1 ? target : lerpf(setFrom, target, 1 - (1 - t) * (1 - t) * (1 - t));
+      redraw = true;
+      if (setE <= 0) setPage = P_TILES;
+    }
+    uint32_t now10 = ms / (setPage == P_WATCH && watchRun ? 100 : 500);      // moving numbers: draw them again
+    if (now10 != tick) { tick = now10; if (watchRun || timerRun || setPage == P_WIFI) redraw = true; }
+    if (redraw) { redraw = setE <= 0; drawScreen(); }
+    else delay(5);
+    return;
   }
 
   // ----- animation: starts slowly, speeds up, stops softly -----
@@ -1355,6 +1753,8 @@ void loop() {
   if (raining || wasRaining) redraw = true; // the whole screen moves (and one last time to clean up)
   wasRaining = raining;
   lastDraw = ms;
+  static uint32_t lastSecond = 0;
+  if ((timerRun || watchRun) && ms / 1000 != lastSecond) { lastSecond = ms / 1000; redraw = true; }   // the small label
   int frame = (int)(turn * HEART_FRAMES) % HEART_FRAMES;
   if (frame == lastFrame && !redraw) { delay(2); return; }       // same picture: nothing to do
   lastFrame = frame;
