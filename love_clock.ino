@@ -1,12 +1,22 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
-#include <WiFi.h>
-#include <time.h>
-#include "secrets.h"
+#include <WiFiManager.h>
+#include <Preferences.h>
+
 
 // Kyiv time with automatic summer/winter switch
-const char* TZ_KYIV = "EET-2EEST,M3.5.0/3,M10.5.0/4";
+const char* TZ_KYIV   = "EET-2EEST,M3.5.0/3,M10.5.0/4";
+const char* TZ_WARSAW = "CET-1CEST,M3.5.0,M10.5.0/3";
 
+Preferences prefs;      // permanent storage (survives power cuts)
+WiFiManager wm;         // the setup portal
+String tzChoice;        // "kyiv" or "warsaw"
+
+const char tzHtml[] =
+  "<p><b>Timezone:</b></p>"
+  "<input type='radio' name='tz' value='kyiv' checked> Kyiv<br>"
+  "<input type='radio' name='tz' value='warsaw'> Warsaw";
+WiFiManagerParameter tzParam(tzHtml);
 // Describes OUR board to the library: which chip, which pins
 class LGFX : public lgfx::LGFX_Device {
   lgfx::Panel_ST7789 _panel;   // screen chip
@@ -37,23 +47,47 @@ public:
 
 LGFX tft;  // our screen object
 
+void showMsg(const char* line1, const char* line2) {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextDatum(middle_center);
+  tft.setTextSize(2);
+  tft.drawString(line1, 160, 100);
+  tft.drawString(line2, 160, 130);
+}
+
+// runs when the portal starts: tell her what to do
+void onPortalStart(WiFiManager* m) {
+  showMsg("Connect your phone to", "LoveClock-Setup Wi-Fi");
+}
+
+// runs when she presses Save on the page
+void onSaveParams() {
+  tzChoice = wm.server->arg("tz");
+  prefs.putString("tz", tzChoice);
+}
+
 void setup() {
+  Serial.begin(115200);
   tft.init();
   tft.setRotation(1);
   tft.setBrightness(200);
-  tft.fillScreen(TFT_BLACK);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.setTextSize(2);
-  tft.setCursor(10, 10);
-  tft.print("Connecting to Wi-Fi...");
 
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);                       // wait until connected
+  prefs.begin("clock", false);                 // open storage "clock"
+  tzChoice = prefs.getString("tz", "kyiv");    // default: Kyiv
+
+  wm.addParameter(&tzParam);
+  wm.setAPCallback(onPortalStart);
+  wm.setSaveParamsCallback(onSaveParams);
+
+  showMsg("Connecting to Wi-Fi...", "");
+  
+  if (!wm.autoConnect("LoveClock-Setup")) {
+    ESP.restart();                             // something failed: try again
   }
 
-  // ask internet time servers for the exact time
-  configTzTime(TZ_KYIV, "pool.ntp.org", "time.google.com");
+  const char* tz = (tzChoice == "warsaw") ? TZ_WARSAW : TZ_KYIV;
+  configTzTime(tz, "pool.ntp.org", "time.google.com");
   tft.fillScreen(TFT_BLACK);
 }
 
@@ -69,6 +103,18 @@ void loop() {
     tft.drawString(timeStr, 160, 100);
     tft.setTextSize(2);
     tft.drawString(dateStr, 160, 160);
+    time_t nowSec = time(nullptr);
+    struct tm start = { };
+    start.tm_year = 126;
+    start.tm_mon = 7;
+    start.tm_mday = 22;
+    start.tm_isdst = -1;
+    long ddate  = mktime(&start);
+    long passedDays = (nowSec - ddate) / 3600 / 24;
+    char daysStr[30];
+    snprintf(daysStr, sizeof(daysStr), "%ld Days together", passedDays);
+
+    tft.drawString(daysStr, 160, 200);
   }
   delay(1000);                        // update once per second
 }
