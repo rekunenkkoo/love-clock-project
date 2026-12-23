@@ -69,7 +69,20 @@ void onSaveParams() {
   prefs.putString("tz", tzChoice);
 }
 
-LGFX_Sprite heart(&tft);            // off-screen canvas for the heart
+LGFX_Sprite heart(&tft);   // off-screen canvas for the heart
+LGFX_Sprite timeSpr(&tft);   // off-screen canvas for the time line
+LGFX_Sprite lineSpr(&tft);   // ...for the date and counter lines
+
+// draw one line of text off-screen, then copy it to the screen in one go
+void drawLine(LGFX_Sprite& spr, int y, const char* text,
+              const lgfx::IFont* font, uint16_t color, uint16_t bg) {
+  spr.fillSprite(bg);
+  spr.setFont(font);
+  spr.setTextDatum(middle_center);
+  spr.setTextColor(color);
+  spr.drawString(text, 160, spr.height() / 2);
+  spr.pushSprite(0, y);
+}
 const int HW = 120, HH = 108;       // heart size in pixels
 const int HX = 100, HY = 12;        // its position on screen
 uint8_t inMask[HH][HW];                     // 1 = pixel is inside the heart
@@ -172,37 +185,40 @@ void buildHeartMap() {
   delete[] D; delete[] tmp;   // free the temporary memory
 }
 
-// {top of heart, bottom of heart, background} for each time of day
-const uint8_t PAL[4][3][3] = {
-  {{255,230,210},{230, 70,100},{26,18,16}},  // morning: cream → rose
-  {{255,200,215},{170, 10, 50},{23,12,16}},  // day: pink → deep red
-  {{250,190,240},{110, 30,200},{20,10,26}},  // evening: pink → purple
-  {{225,200,255},{ 55, 20,120},{ 7, 8,20}}   // night: pastel violet → dark violet
-};
-// minute of the day when each palette is "pure" (night = 1:00 next day)
-const float ANCHOR[4] = {8*60, 14*60, 19.5*60, 25*60};
 
-uint8_t topC[3], botC[3], bgC[3];   // current blended colours
+uint8_t topC[3], botC[3], bgC[3];   // current colours
 int lastMinute = -1;
 
 uint8_t mix(uint8_t a, uint8_t b, float t) { return a + (b - a) * t; }
 uint8_t clamp8(float v) { return v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v); }
 
-// blend the two palettes we're between, based on the time
+// colour wheel -> RGB.  h = angle 0..360, s = saturation 0..1, v = brightness 0..1
+void hsvToRgb(float h, float s, float v, uint8_t out[3]) {
+  h = fmodf(h, 360.0f);
+  if (h < 0) h += 360.0f;
+  float c = v * s;                                  // how much colour
+  float x = c * (1 - fabsf(fmodf(h / 60.0f, 2) - 1));
+  float m = v - c;                                  // how much grey/white
+  float r, g, b;
+  if      (h < 60)  { r = c; g = x; b = 0; }
+  else if (h < 120) { r = x; g = c; b = 0; }
+  else if (h < 180) { r = 0; g = c; b = x; }
+  else if (h < 240) { r = 0; g = x; b = c; }
+  else if (h < 300) { r = x; g = 0; b = c; }
+  else              { r = c; g = 0; b = x; }
+  out[0] = (r + m) * 255;
+  out[1] = (g + m) * 255;
+  out[2] = (b + m) * 255;
+}
+
+// pick today's colours from the time
 void updatePalette(int minuteOfDay) {
-  float m = minuteOfDay;
-  if (m < ANCHOR[0]) m += 1440;             // before 8:00 belongs to "last night"
-  int i = 0;
-  while (i < 3 && m >= ANCHOR[i + 1]) i++;  // find the palette we're after
-  int j = (i + 1) % 4;                      // ...and the one we're heading to
-  float a0 = ANCHOR[i];
-  float a1 = (j == 0) ? ANCHOR[0] + 1440 : ANCHOR[j];
-  float t = (m - a0) / (a1 - a0);           // 0..1 progress between them
-  for (int k = 0; k < 3; k++) {
-    topC[k] = mix(PAL[i][0][k], PAL[j][0][k], t);
-    botC[k] = mix(PAL[i][1][k], PAL[j][1][k], t);
-    bgC[k]  = mix(PAL[i][2][k], PAL[j][2][k], t);
-  }
+  float p = ((minuteOfDay - 360 + 1440) % 1440) / 1440.0f;  // 0 at 6:00 ... 1 at next 6:00
+  float tri = (p < 0.5f) ? p * 2 : (1 - p) * 2;             // 0 -> 1 (at 18:00) -> 0
+  float hue = 250 + 90 * tri;                               // 250 blue-violet ... 340 magenta-red
+  hsvToRgb(hue + 45, 0.60f, 1.00f, topC);   // light, pastel, shifted a bit
+  hsvToRgb(hue,      1.00f, 0.55f, botC);   // deep, full colour
+  hsvToRgb(hue,      0.60f, 0.09f, bgC);    // background: almost black, slight tint
 }
 
 float zb[HW], bx[HW], by[HW], bz[HW];   // per-row: nearest depth + its direction
@@ -301,11 +317,15 @@ void drawInfo(struct tm& now) {
   uint16_t textC = tft.color565(mix(topC[0],255,0.6), mix(topC[1],255,0.6), mix(topC[2],255,0.6));
   uint16_t accC  = tft.color565(topC[0], topC[1], topC[2]);
 
-  // repaint the background everywhere except the heart
-  tft.fillRect(0, 0, HX, 240, bg);
-  tft.fillRect(HX + HW, 0, 320 - HX - HW, 240, bg);
-  tft.fillRect(HX, 0, HW, HY, bg);
-  tft.fillRect(HX, HY + HH, HW, 240 - HY - HH, bg);
+  
+    // background only where there is no text (text lines paint their own)
+  tft.fillRect(0, 0, 320, HY, bg);                    // above the heart
+  tft.fillRect(0, HY, HX, HH, bg);                    // left of the heart
+  tft.fillRect(HX + HW, HY, 320 - HX - HW, HH, bg);   // right of the heart
+  tft.fillRect(0, 120, 320, 11, bg);                  // gaps between lines
+  tft.fillRect(0, 169, 320, 10, bg);
+  tft.fillRect(0, 201, 320, 1, bg);
+  tft.fillRect(0, 224, 320, 16, bg);
 
   char timeStr[6], dateStr[20];
   strftime(timeStr, sizeof(timeStr), "%H:%M", &now);
@@ -322,15 +342,9 @@ void drawInfo(struct tm& now) {
   char daysStr[30];
   snprintf(daysStr, sizeof(daysStr), "%ld Days together", passedDays);
 
-  tft.setTextDatum(middle_center);
-  tft.setTextSize(1);
-  tft.setTextColor(textC, bg);
-  tft.setFont(&fonts::Orbitron_Light_32);
-  tft.drawString(timeStr, 160, 150);
-  tft.setFont(&fonts::FreeSans9pt7b);
-  tft.drawString(dateStr, 160, 190);
-  tft.setTextColor(accC, bg);
-  tft.drawString(daysStr, 160, 213);
+  drawLine(timeSpr, 131, timeStr, &fonts::Orbitron_Light_32, textC, bg);
+  drawLine(lineSpr, 179, dateStr, &fonts::FreeSans9pt7b,     textC, bg);
+  drawLine(lineSpr, 202, daysStr, &fonts::FreeSans9pt7b,     accC,  bg);
 }
 
 void setup() {
@@ -341,6 +355,10 @@ void setup() {
   buildHeartMap();                 // build first, while memory is free
   heart.setColorDepth(16);
   heart.createSprite(HW, HH);
+  timeSpr.setColorDepth(16);
+  timeSpr.createSprite(320, 38);
+  lineSpr.setColorDepth(16);
+  lineSpr.createSprite(320, 22);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
 
   prefs.begin("clock", false);                 // open storage "clock"
@@ -365,7 +383,7 @@ void loop() {
   struct tm now;
   if (!getLocalTime(&now, 0)) return;       // no time yet: try again
 
-  int minuteOfDay = now.tm_hour * 60 + now.tm_min;
+  int minuteOfDay = now.tm_hour * 60 + now.tm_min; 
   if (minuteOfDay != lastMinute) {          // runs once a minute
     lastMinute = minuteOfDay;
     updatePalette(minuteOfDay);
@@ -374,6 +392,7 @@ void loop() {
     drawInfo(now);
   }
 
-  float t = millis() / 1000.0f;             // seconds since start
+  float t = millis() / 1000.0f;
+               // seconds since start
   drawHeart(t * 1.2f, 1.0f + 0.04f * sinf(t * 7.5f));  // spin + gentle beat
 }
