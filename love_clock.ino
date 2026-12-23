@@ -98,7 +98,7 @@ LGFX tft;  // our screen object
 // and x a little to the left. The numbers come from real touches on buttons whose places we know.
 bool readTouch(int32_t& x, int32_t& y) {
   if (!tft.getTouch(&x, &y)) return false;
-  x = constrain((long)(26 + x * 0.96f), 0L, 319L);
+  x = constrain((long)(3 + x * 1.055f), 0L, 319L);
   y = constrain((long)(242 - y * 1.82f), 0L, 239L);
   return true;
 }
@@ -748,7 +748,8 @@ int setPage = P_TILES;
 bool setOpen = false;             // open (or opening)
 float setE = 0;                   // 0 = hidden above the screen, 1 = covers the whole screen
 bool timerRun = false, watchRun = false, alertOn = false, wifiSure = false;
-int timerMin = 5;                 // the timer is set to this many minutes
+int timerSet = 5 * 60;            // the timer is set to this many seconds
+int timerUnit = 1;                // what + and - change: 0 = hours, 1 = minutes, 2 = seconds
 int32_t timerLeft = 5 * 60000;    // milliseconds left while it is paused
 uint32_t timerDue = 0, watchStart = 0, watchSum = 0;
 int dayLight = 200;               // screen brightness right now
@@ -763,8 +764,12 @@ int32_t timerNow() {
 }
 uint32_t watchNow() { return watchSum + (watchRun ? millis() - watchStart : 0); }
 
-// milliseconds -> "04:59" (minutes can go over 59)
-void minSec(uint32_t ms, char* out, size_t size) { snprintf(out, size, "%02u:%02u", (unsigned)(ms / 60000), (unsigned)(ms / 1000 % 60)); }
+// milliseconds -> "04:59", or "1:04:59" from one hour
+void minSec(uint32_t ms, char* out, size_t size) {
+  unsigned s = ms / 1000;
+  if (s >= 3600) snprintf(out, size, "%u:%02u:%02u", s / 3600, s / 60 % 60, s % 60);
+  else snprintf(out, size, "%02u:%02u", s / 60, s % 60);
+}
 
 // Is the finger inside this rectangle?
 bool inside(int x, int y, int w, int h) { return fingerX >= x && fingerX < x + w && fingerY >= y && fingerY < y + h; }
@@ -898,7 +903,7 @@ void drawSettings(int oy) {
       icon(k, x + 50, y + 24 + oy, on ? bg : soft, back);
       label(names[k], x + 50, y + 54 + oy, on ? bg : white);
       if (k == 0) snprintf(t, sizeof(t), photoCount ? "%d" : "none yet", (int)photoCount);
-      if (k == 1) { if (timerRun || timerLeft != timerMin * 60000) minSec(timerNow() + 999, t, sizeof(t)); else snprintf(t, sizeof(t), "%d min", timerMin); }
+      if (k == 1) minSec(timerNow() + 999, t, sizeof(t));
       if (k == 2) minSec(watchNow(), t, sizeof(t));
       if (k == 3) { if (lightUser) snprintf(t, sizeof(t), "%d%%", lightUser * 100 / 255); else snprintf(t, sizeof(t), "Auto"); }
       if (k == 4) snprintf(t, sizeof(t), "%s", cityTime);
@@ -916,8 +921,14 @@ void drawSettings(int oy) {
   }
 
   if (setPage == P_TIMER) {
-    minSec(timerNow() + (timerNow() ? 999 : 0), t, sizeof(t));
-    bigDigits(t, 160, 103 + oy, strlen(t) > 5 ? 1.15f : 1.35f);
+    unsigned sec = (timerNow() + 999) / 1000;
+    snprintf(t, sizeof(t), "%02u:%02u:%02u", sec / 3600, sec / 60 % 60, sec % 60);
+    if (!alertOn) {                                              // the part that + and - change
+      strip.fillSmoothRoundRect(70 + timerUnit * 64, 74 + oy, 52, 58, 14, card);
+      const char* units[] = {"hours", "min", "sec"};
+      label(units[timerUnit], 96 + timerUnit * 64, 146 + oy, soft);
+    }
+    bigDigits(t, 160, 103 + oy, 0.92f);
     if (alertOn) button("OK", 10, 168, 300, 56, true, oy);
     else {
       button("", 8, 74, 56, 58, false, oy);
@@ -931,9 +942,9 @@ void drawSettings(int oy) {
   }
   if (setPage == P_WATCH) {
     uint32_t ms = watchNow();
-    if (ms < 3600000) snprintf(t, sizeof(t), "%02u:%02u.%u", (unsigned)(ms / 60000), (unsigned)(ms / 1000 % 60), (unsigned)(ms / 100 % 10));
-    else snprintf(t, sizeof(t), "%u:%02u:%02u", (unsigned)(ms / 3600000), (unsigned)(ms / 60000 % 60), (unsigned)(ms / 1000 % 60));
-    bigDigits(t, 160, 103 + oy, 1.5f);
+    snprintf(t, sizeof(t), "%02u:%02u:%02u.%u", (unsigned)(ms / 3600000), (unsigned)(ms / 60000 % 60),
+             (unsigned)(ms / 1000 % 60), (unsigned)(ms / 100 % 10));
+    bigDigits(t, 160, 103 + oy, 1.25f);
     button(watchRun ? "Stop" : "Start", 10, 168, 145, 56, true, oy);
     button("Reset", 165, 168, 145, 56, false, oy);
   }
@@ -987,11 +998,12 @@ void drawStrip(int top) {
     if (timerRun || watchRun) {                       // the timer or the stopwatch is working: a small label
       char t[12];
       minSec(timerRun ? timerNow() + 999 : watchNow(), t, sizeof(t));
-      strip.fillSmoothRoundRect(10, 14 - top, 76, 28, 14, rgb(cardC));
       strip.setFont(&ukFont);
       strip.setTextSize(1);
+      int w = strip.textWidth(t) + 18;                // wider when there are hours
+      strip.fillSmoothRoundRect(8, 14 - top, w, 28, 14, rgb(cardC));
       strip.setTextColor(TFT_WHITE);
-      strip.drawString(t, 48, 28 - top);
+      strip.drawString(t, 8 + w / 2, 28 - top);
     }
   }
 
@@ -1359,13 +1371,18 @@ void showSettings(bool open) {
   wifiSure = false;
 }
 
-void setTimerMinutes(int m) {
-  int old = timerMin;
-  timerMin = constrain(m, 1, 180);
-  if (timerRun) {                                                // while it runs, + and - change the time that is left
-    timerDue += (timerMin - old) * 60000;
+// + and - on the timer page: change the chosen part (hours, minutes or seconds)
+void changeTimer(int steps) {
+  const int unitSec[] = {3600, 60, 1};
+  int32_t left = (timerNow() + 999) / 1000;                      // whole seconds left now
+  int32_t change = steps * unitSec[timerUnit];
+  if (left + change < 0) change = timerUnit == 0 ? 0 : -left;    // not below zero
+  if (left + change > 86399) change = 0;                         // not over 23:59:59
+  timerSet = constrain(timerSet + change, 0, 86399);
+  if (timerRun) {
+    timerDue += change * 1000;
     if ((int32_t)(timerDue - millis()) < 1000) timerDue = millis() + 1000;
-  } else timerLeft = timerMin * 60000;
+  } else timerLeft = (left + change) * 1000;
 }
 
 void setLight(int light) {
@@ -1396,10 +1413,14 @@ bool settingsTap(int minuteOfDay) {
   if (fingerY < 48 && fingerX < 130) { setPage = P_TILES; wifiSure = false; return false; }     // Back
   bool left = fingerX < 160, bottom = fingerY >= 156;
   if (setPage == P_TIMER) {
-    if (!bottom) { if (fingerX < 80) setTimerMinutes(timerMin - 1); if (fingerX > 240) setTimerMinutes(timerMin + 1); }
-    else if (!left) { timerRun = false; timerLeft = timerMin * 60000; }     // Reset
+    if (!bottom) { 
+      if (fingerX < 68) changeTimer(-1);
+      else if (fingerX > 252) changeTimer(1);
+      else timerUnit = constrain((fingerX - 64) / 64, 0, 2);                // she tapped the hours, minutes or seconds
+    }
+    else if (!left) { timerRun = false; timerLeft = timerSet * 1000; }       // Reset
     else if (timerRun) { timerLeft = timerNow(); timerRun = false; }        // Pause
-    else { timerDue = millis() + timerLeft; timerRun = true; }              // Start
+    else if (timerLeft > 0) { timerSet = timerSet ? timerSet : timerLeft / 1000; timerDue = millis() + timerLeft; timerRun = true; }   // Start
   } else if (setPage == P_WATCH && bottom) {
     if (!left) { watchSum = 0; watchStart = millis(); }                     // Reset
     else if (watchRun) { watchSum = watchNow(); watchRun = false; }         // Stop
@@ -1689,7 +1710,7 @@ void loop() {
       redraw = true;
       if (tap || pull || ms - alertAt > 60000) {
         alertOn = raining = false;
-        timerLeft = timerMin * 60000;
+        timerLeft = timerSet * 1000;
         setLight(dayLight);
         showSettings(false);
         setPage = P_TIMER;                                      // keep this page while it slides away
@@ -1707,12 +1728,12 @@ void loop() {
       setPage = page;
     }
     // holding + or - on the timer page: faster and faster
-    if (down && !swiped && setPage == P_TIMER && setE >= 1 && !alertOn && fingerY > 60 && fingerY < 150 && (fingerX < 80 || fingerX > 240)
+    if (down && !swiped && setPage == P_TIMER && setE >= 1 && !alertOn && fingerY > 60 && fingerY < 150 && (fingerX < 68 || fingerX > 252)
         && ms - downAt > 500 && ms - stepAt > 130) {
       stepAt = ms;
       held = true;                                              // so lifting the finger is not one more tap
       int step = ms - downAt > 2500 ? 5 : 1;
-      setTimerMinutes(timerMin + (fingerX < 80 ? -step : step));
+      changeTimer(fingerX < 68 ? -step : step);
       redraw = true;
     }
     if (setOpen && !alertOn && ms - usedAt > 120000 && setPage != P_WATCH && setPage != P_TIMER) showSettings(false);   // forgotten
