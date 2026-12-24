@@ -141,30 +141,35 @@ void touchTerms(float a, float b, float* t) {                    // a = up-down,
 // pressure. When the finger presses lightly, a bit of the previous measurement stays in the next one, and then lines lean and
 // shake. So we ask the chip ourselves: 12 times the same, and only the last 6 count.
 float fingerSoft = 0;             // how softly she presses: 2 = hard, 10 = normal, 50 = very softly
+float rawA = 0, rawB = 0, rawZ1 = 0, rawZ2 = 0;        // the last numbers of the chip
 bool readRaw(float& a, float& b) {
   if (lgfx::gpio_in(36)) return false;                           // the chip pulls this wire down as long as somebody touches the glass
-  const int N = 12;
-  uint8_t d[(N * 2 + 6) * 2 + 1] = {};
+  const int N = 10, Z = 5;                                       // so many times each. The first ones don't count
+  uint8_t d[(N * 2 + Z * 2) * 2 + 1] = {};
   for (int k = 0; k < N; k++) { d[k * 2] = 0x91; d[(N + k) * 2] = 0xD1; }            // the commands of the chip: the two directions...
-  for (int k = 0; k < 3; k++) { d[(N * 2 + k) * 2] = 0xB1; d[(N * 2 + 3 + k) * 2] = 0xC1; }        // ...and two for the pressure
+  for (int k = 0; k < Z; k++) { d[(N * 2 + k) * 2] = 0xB1; d[(N * 2 + Z + k) * 2] = 0xC1; }        // ...and two for the pressure
   d[sizeof(d) - 1] = 0x80;                                       // sleep
   lgfx::spi::beginTransaction(SPI3_HOST, 1000000, 0);
   lgfx::gpio_lo(33);
   lgfx::spi::readBytes(SPI3_HOST, d, sizeof(d));
   lgfx::gpio_hi(33);
   lgfx::spi::endTransaction(SPI3_HOST);
-  auto value = [&](int k) { return (d[k * 2 + 1] << 8 | d[k * 2 + 2]) >> 3 & 0xFFF; };
-  auto average = [&](int first) {                                // of 6 numbers, without the smallest and the biggest
+  auto average = [&](int first, int n) {                         // of n numbers, without the smallest and the biggest
     int sum = 0, lo = 9999, hi = 0;
-    for (int k = first; k < first + 6; k++) { int v = value(k); sum += v; lo = min(lo, v); hi = max(hi, v); }
-    return (sum - lo - hi) / 4.0f;
+    for (int k = first; k < first + n; k++) {
+      int v = (d[k * 2 + 1] << 8 | d[k * 2 + 2]) >> 3 & 0xFFF;
+      sum += v; lo = min(lo, v); hi = max(hi, v);
+    }
+    return (sum - lo - hi) / (n - 2.0f);
   };
-  b = average(N - 6);
-  a = average(N * 2 - 6);
+  b = average(N - 6, 6);
+  a = average(N * 2 - 6, 6);
+  rawA = a; rawB = b;
+  rawZ1 = average(N * 2 + 1, Z - 1);
+  rawZ2 = average(N * 2 + Z + 1, Z - 1);
   // The pressure is measured through the glass, and from one corner the way is 3 times longer than from the other: the same
   // finger gives 1400 at the bottom left and 600 at the top right. So we take this way out: what stays is only the finger.
-  float press = 4095 + (value(N * 2 + 1) + value(N * 2 + 2) - value(N * 2 + 4) - value(N * 2 + 5)) / 2.0f;
-  float way = a / 4096 + 1 - b / 4096;
+  float press = 4095 + rawZ1 - rawZ2, way = a / 4096 + 1 - b / 4096;
   fingerSoft = press > 1 ? way * (4095 / press - 1) : 999;
   return fingerSoft < 60 && a > 128 && a < 3968 && b > 128 && b < 3968;
 }
@@ -226,20 +231,20 @@ void calibrateTouch() {
     X[n] = 16 + n % 5 * 72;
     Y[n] = 16 + n / 5 * 69;
     cross(X[n], Y[n], TFT_WHITE);
-    double sumA = 0, sumB = 0;
+    double sumA = 0, sumB = 0, sum1 = 0, sum2 = 0;
     int count = 0;
     uint32_t since = 0;
     while (count < 150) {
       if (millis() - started > 240000) { touchDone = 1; return; }          // nobody is there
-      if (!readRaw(a, b) || fingerSoft > 25) { since = count = sumA = sumB = 0; }
+      if (!readRaw(a, b) || fingerSoft > 25) { since = count = sumA = sumB = sum1 = sum2 = 0; }
       else if (!since) since = millis();
-      else if (millis() - since > 250) { sumA += a; sumB += b; count++; }  // the first moment is not exact
+      else if (millis() - since > 250) { sumA += a; sumB += b; sum1 += rawZ1; sum2 += rawZ2; count++; }  // the first moment is not exact
       delay(1);
     }
     a = sumA / count; b = sumB / count;
     touchTerms(a, b, t[n]);
     use[n] = true;
-    Serial.printf("cross %d at %d %d: %.1f %.1f, softness %.1f\n", n + 1, (int)X[n], (int)Y[n], a, b, fingerSoft);
+    Serial.printf("cross %d at %d %d: %.1f %.1f %.1f %.1f\n", n + 1, (int)X[n], (int)Y[n], a, b, sum1 / count, sum2 / count);
     cross(X[n], Y[n], TFT_GREEN);
     for (uint32_t away = millis(); millis() - away < 250; delay(2)) if (readRaw(a, b)) away = millis();
     tft.fillRect(X[n] - 12, Y[n] - 12, 25, 25, TFT_BLACK);
@@ -2906,7 +2911,8 @@ void reasonLoop() {
 // ---------- she draws for Ihor: swipe up ----------
 // Every line is remembered as points. The picture in the memory (the "page") is made from these points whenever we need it:
 // the whole sheet, a magnified part of it, or a piece of the big picture for Telegram.
-const int SHEET_W = 320, SHEET_H = 192;                          // the buttons are below the sheet
+const int SHEET_W = 320, SHEET_H = 192, SHEET_Y = 48;            // the sheet starts at this row, the buttons are above it:
+                                                                 // our glass has a small crack near the top edge
 const uint8_t PEN[5][3] = {{14, 10, 16}, {255, 255, 255}, {255, 92, 122}, {255, 206, 84}, {96, 190, 255}};   // the sheet and 4 pens
 const float PEN_R = 2.4f, ERASER_R = 10;                         // how thick they are (half of it, in pixels)
 const float ZOOM = 2.5f;                                         // the magnifier
@@ -2956,7 +2962,7 @@ void sketchLine(float x0, float y0, float x1, float y1) {
   float dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy, part = len2 > 0 ? 1 / len2 : 0;
   float in2 = r > 0.5f ? (r - 0.5f) * (r - 0.5f) : 0, out2 = (r + 0.5f) * (r + 0.5f);
   uint16_t out[320];
-  if (!sketchQuiet) { tft.startWrite(); tft.setAddrWindow(xa, ya, xb - xa + 1, yb - ya + 1); }
+  if (!sketchQuiet) { tft.startWrite(); tft.setAddrWindow(xa, ya + SHEET_Y, xb - xa + 1, yb - ya + 1); }
   for (int y = ya; y <= yb; y++) {
     uint8_t* row = pageRow(y);
     for (int x = xa; x <= xb; x++) {
@@ -3055,7 +3061,7 @@ void drawDots() {
 void showPage() {                                                // the clip part of the page goes to the screen
   uint16_t out[320];
   tft.startWrite();
-  tft.setAddrWindow(clipX0, clipY0, clipX1 - clipX0 + 1, clipY1 - clipY0 + 1);
+  tft.setAddrWindow(clipX0, clipY0 + SHEET_Y, clipX1 - clipX0 + 1, clipY1 - clipY0 + 1);
   for (int y = clipY0; y <= clipY1; y++) {
     const uint8_t* row = pageRow(y);
     for (int x = clipX0; x <= clipX1; x++) out[x - clipX0] = sketchLook[x & 1 ? row[x / 2] & 15 : row[x / 2] >> 4];
@@ -3352,7 +3358,7 @@ void drawSketchTools() {
       s.drawWideLine(285, c + 5, 292, c + 10, 0.7f, ink);
       s.fillTriangle(282, c + 5, 282, c + 11, 287, c + 8, ink);
     }
-    s.pushSprite(0, SHEET_H + part * 24);
+    s.pushSprite(0, part * 24);
     tft.waitDMA();
   }
 }
@@ -3367,7 +3373,7 @@ void sketchText(const char* text, int y) {                       // a pale text 
     s.setTextColor(blend(PEN[0], WHITE_C, 0.5f));
     s.drawString(text, 160, 15);
   }
-  s.pushSprite(0, y);
+  s.pushSprite(0, SHEET_Y + y);
   tft.waitDMA();
 }
 void showSheet() {                                               // everything again
@@ -3545,7 +3551,7 @@ bool saveSketch(const char* path) {
   return ok;
 }
 
-void sketchTap(int x) {                                          // the buttons below the sheet
+void sketchTap(int x) {                                          // the buttons above the sheet
   bool picking = zoomPick;
   zoomPick = false;
   if (x < 37) { closeSketch(); return; }                         // the x
@@ -3605,6 +3611,10 @@ void pullString(float& x, float& y, float toX, float toY) {
   y += dy * (d - STRING) / d;
 }
 
+// for me: what does the glass say along a line? (only in the Serial Monitor)
+struct Probe { float x, y, a, b, z1, z2; } probe[12];
+int probes = 0;
+
 // runs all the time while she draws
 void sketchLoop() {
   static bool line = false, button = false, contact = false;     // she draws; she presses a button; the finger touches the glass
@@ -3614,17 +3624,23 @@ void sketchLoop() {
   static float fx, fy, vx, vy;                                   // the finger: place and speed
   static float ax, ay, bx, by, lastX, lastY;                     // a knot in the middle of the string, the pen, the last point
   static bool toolsOld = false;                                  // the buttons must be drawn again after this line
+  static bool slid = false;                                      // the finger moved over the buttons: this is not a tap
+  static float pressX, pressY;
   static int buttonX = 0, breaks = 0, longest = 0;
   static float softMin = 0, softMax = 0;
   const int WAIT = 14;
   float x, y;
   bool touch = readFinger(x, y);
+  if (touch && probes < 12 && (!probes || fabsf(x - probe[probes - 1].x) + fabsf(y - probe[probes - 1].y) > 27)) {
+    probe[probes++] = {x, y, rawA, rawB, rawZ1, rawZ2};
+  }
+  y -= SHEET_Y;                                                  // from here on: a place on the sheet. Above it are the buttons
   uint32_t ms = millis();
   if (sketchLift) {                                              // still the swipe that opened this page
     if (touch) lastAt = ms;
     line = button = contact = false;
     usedAt = ms;
-    if (!touch && ms - lastAt > 60) sketchLift = false;
+    if (!touch && ms - lastAt > 60) { sketchLift = false; probes = 0; }
     delay(2);
     return;
   }
@@ -3639,7 +3655,7 @@ void sketchLoop() {
   auto sheetX = [](float x) { return (x + 0.5f) / pageZoom + pageX - 0.5f; };         // from the screen to the sheet
   auto sheetY = [](float y) { return (y + 0.5f) / pageZoom + pageY - 0.5f; };
   auto startLine = [&](float x, float y) {
-    if (y >= SHEET_H) { button = true; buttonX = x; return; }
+    if (y < 0) { button = true; slid = false; buttonX = pressX = x; pressY = y; return; }
     if (zoomPick) {                                              // the magnifier: this place
       setZoom(ZOOM, x, y);
       showSheet();
@@ -3668,6 +3684,9 @@ void sketchLoop() {
     if (fabsf(fx - lastX) + fabsf(fy - lastY) > 1.5f) point(fx, fy);
     penUp();
     line = false;
+    for (int k = 0; k < probes; k++) Serial.printf("%s%.0f %.0f: %.0f %.0f %.0f %.0f", k % 6 ? " | " : k ? "\n" : "", probe[k].x, probe[k].y, probe[k].a, probe[k].b, probe[k].z1, probe[k].z2);
+    Serial.println();
+    probes = 0;
     Serial.printf("softness %.1f..%.1f, %d breaks, longest %d ms. ", softMin, softMax, breaks, longest);
     finishLine();
     if (toolsOld || sendLook || undoLook != canGoBack()) { toolsOld = false; sendLook = 0; drawSketchTools(); }
@@ -3676,7 +3695,11 @@ void sketchLoop() {
     uint32_t us = micros();
     float ms = (us - stepAt) / 1000.0f;                          // since the last time
     stepAt = us;
-    if (button) return;
+    if (button) {
+      if (hypotf(x - pressX, y - pressY) > 16) slid = true;      // not a tap: she started to draw a bit too high
+      if (slid && y >= 2) { button = false; startLine(x, y); }
+      return;
+    }
     if (!line) { startLine(x, y); return; }
     if (ms > 40) {                                               // the finger was away for a moment. Is it still the same line?
       breaks++;
@@ -3716,7 +3739,7 @@ void sketchLoop() {
   } else {
     if (contact && !line && !button && waiting) startLine(waitX[waiting / 2], waitY[waiting / 2]);     // a very short tap
     contact = false;
-    if (button && ms - lastAt > 50) { button = false; sketchTap(buttonX); }
+    if (button && ms - lastAt > 50) { button = false; if (!slid) sketchTap(buttonX); }
     else if (line && ms - lastAt > 220) endLine();               // really up, not just a moment of light touch
   }
   if (sketchOn && ms - usedAt > 600000) closeSketch();           // forgotten for 10 minutes
