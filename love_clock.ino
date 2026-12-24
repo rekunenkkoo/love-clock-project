@@ -38,6 +38,16 @@ const Special SPECIAL[] = {
   {14,  2, "З Днем закоханих, Аліско ❤"},
   { 8,  3, "З 8 Березня, Аліско ❤"},
 };
+// Her quick answers (she swipes up): the text on the button, and what Ihor gets in Telegram
+struct Say { const char *text, *message; };
+const Say SAY[] = {
+  {"Люблю тебе ❤",  "Аліска: Люблю тебе ❤️"},
+  {"Сумую",         "Аліска: Сумую за тобою 🥺"},
+  {"Обійми мене",   "Аліска: Обійми мене 🤗"},
+  {"Подзвони мені", "Аліска: Подзвони мені 📞"},
+  {"Я вже вдома",   "Аліска: Я вже вдома 🏠"},
+  {"Добраніч",      "Аліска: Добраніч 🌙"},
+};
 // =============================================
 
 // Kyiv time with automatic summer/winter switch
@@ -102,13 +112,160 @@ lgfx::VLWfont ukFont;        // our font with Ukrainian letters
 lgfx::PointerWrapper smallData;
 lgfx::VLWfont smallFont;     // a real smaller font: shrinking the normal one loses pixels and breaks the letters
 
-// Where is the finger? This touchscreen reports y upside down and squeezed (top = 133, bottom = 0),
-// and x a little to the left. The numbers come from real touches on buttons whose places we know.
-bool readTouch(int32_t& x, int32_t& y) {
-  if (!tft.getTouch(&x, &y)) return false;
-  x = constrain((long)(3 + x * 1.055f), 0L, 319L);
-  y = constrain((long)(242 - y * 1.82f), 0L, 239L);
+// The touch chip is not restarted together with the clock. It tells about a finger (wire 36) only after the command "sleep",
+// so when a restart cuts it off in the middle of a command, the screen does not feel anything until the power is off for a
+// moment. That is why we say "sleep" at the start and then again and again.
+void calmTouch() {
+  uint8_t d[6] = {0, 0, 0, 0x90, 0, 0x80};                       // zeros finish the old command; one normal measurement; sleep
+  lgfx::spi::beginTransaction(SPI3_HOST, 1000000, 0);
+  lgfx::gpio_lo(33);
+  lgfx::spi::readBytes(SPI3_HOST, d, sizeof(d));
+  lgfx::gpio_hi(33);
+  lgfx::spi::endTransaction(SPI3_HOST);
+  delayMicroseconds(300);                                        // the wire needs a moment
+}
+
+// ----- from the numbers of the touch chip to the place on the screen -----
+// The glass of this board is not exact: its left and right side do not even agree about what is level. So we use a formula
+// with 6 numbers for x and 6 for y. /touch finds them: Ihor touches 20 crosses, and the clock calculates (see calibrateTouch).
+const float TOUCH_MAP[12] = {160.7f, 0, 158.7f, 0, 0, 0,   119.8f, 120.8f, -19.8f, 0, 0, 0};
+float touchMap[12];
+void touchTerms(float a, float b, float* t) {                    // a = up-down, b = left-right, 0..4095
+  float u = (a - 2900) / 1000, v = (b - 2050) / 1650;
+  t[0] = 1; t[1] = u; t[2] = v; t[3] = u * v; t[4] = u * u; t[5] = v * v;
+}
+
+// Ask the chip. The library is made for buttons: after every single measurement it switches between left-right, up-down and
+// pressure. When the finger presses lightly, a bit of the previous measurement stays in the next one, and then lines lean and
+// shake. So we ask the chip ourselves: 12 times the same, and only the last 6 count.
+float fingerSoft = 0;             // how softly she presses: 2 = hard, 10 = normal, 50 = very softly
+bool readRaw(float& a, float& b) {
+  if (lgfx::gpio_in(36)) return false;                           // the chip pulls this wire down as long as somebody touches the glass
+  const int N = 12;
+  uint8_t d[(N * 2 + 6) * 2 + 1] = {};
+  for (int k = 0; k < N; k++) { d[k * 2] = 0x91; d[(N + k) * 2] = 0xD1; }            // the commands of the chip: the two directions...
+  for (int k = 0; k < 3; k++) { d[(N * 2 + k) * 2] = 0xB1; d[(N * 2 + 3 + k) * 2] = 0xC1; }        // ...and two for the pressure
+  d[sizeof(d) - 1] = 0x80;                                       // sleep
+  lgfx::spi::beginTransaction(SPI3_HOST, 1000000, 0);
+  lgfx::gpio_lo(33);
+  lgfx::spi::readBytes(SPI3_HOST, d, sizeof(d));
+  lgfx::gpio_hi(33);
+  lgfx::spi::endTransaction(SPI3_HOST);
+  auto value = [&](int k) { return (d[k * 2 + 1] << 8 | d[k * 2 + 2]) >> 3 & 0xFFF; };
+  auto average = [&](int first) {                                // of 6 numbers, without the smallest and the biggest
+    int sum = 0, lo = 9999, hi = 0;
+    for (int k = first; k < first + 6; k++) { int v = value(k); sum += v; lo = min(lo, v); hi = max(hi, v); }
+    return (sum - lo - hi) / 4.0f;
+  };
+  b = average(N - 6);
+  a = average(N * 2 - 6);
+  // The pressure is measured through the glass, and from one corner the way is 3 times longer than from the other: the same
+  // finger gives 1400 at the bottom left and 600 at the top right. So we take this way out: what stays is only the finger.
+  float press = 4095 + (value(N * 2 + 1) + value(N * 2 + 2) - value(N * 2 + 4) - value(N * 2 + 5)) / 2.0f;
+  float way = a / 4096 + 1 - b / 4096;
+  fingerSoft = press > 1 ? way * (4095 / press - 1) : 999;
+  return fingerSoft < 60 && a > 128 && a < 3968 && b > 128 && b < 3968;
+}
+
+// where is the finger on the screen?
+bool readFinger(float& x, float& y) {
+  float a, b, t[6];
+  if (!readRaw(a, b)) return false;
+  touchTerms(a, b, t);
+  x = y = 0;
+  for (int k = 0; k < 6; k++) { x += touchMap[k] * t[k]; y += touchMap[6 + k] * t[k]; }
   return true;
+}
+bool readTouch(int32_t& x, int32_t& y) {                         // the same for the buttons: whole pixels
+  float fx, fy;
+  if (!readFinger(fx, fy)) return false;
+  x = constrain((long)(fx + 0.5f), 0L, 319L);
+  y = constrain((long)(fy + 0.5f), 0L, 239L);
+  return true;
+}
+
+// Which 6 numbers fit best? (least squares: the sum of all squared mistakes becomes as small as possible)
+bool solveTouch(const float (*t)[6], const float* want, const bool* use, int n, float* out) {
+  double m[6][7] = {};
+  for (int k = 0; k < n; k++) if (use[k])
+    for (int i = 0; i < 6; i++) { for (int j = 0; j < 6; j++) m[i][j] += (double)t[k][i] * t[k][j]; m[i][6] += (double)t[k][i] * want[k]; }
+  for (int i = 0; i < 6; i++) {
+    int best = i;
+    for (int j = i + 1; j < 6; j++) if (fabs(m[j][i]) > fabs(m[best][i])) best = j;
+    if (fabs(m[best][i]) < 1e-6) return false;
+    for (int c = 0; c < 7; c++) std::swap(m[i][c], m[best][c]);
+    for (int j = 0; j < 6; j++) if (j != i) { double f = m[j][i] / m[i][i]; for (int c = i; c < 7; c++) m[j][c] -= f * m[i][c]; }
+  }
+  for (int i = 0; i < 6; i++) out[i] = m[i][6] / m[i][i];
+  return true;
+}
+
+volatile bool touchAsk = false;   // Telegram task -> loop: show the crosses
+volatile int touchDone = 0;       // loop -> Telegram task: 1 = it did not work, otherwise the average mistake in 1/10 of a pixel + 10
+
+// 20 crosses. Every one must be held until it gets green
+void calibrateTouch() {
+  const int N = 20;
+  float t[N][6], X[N], Y[N], a, b;
+  bool use[N];
+  uint32_t started = millis();
+  auto cross = [](int x, int y, uint16_t c) {
+    tft.drawWideLine(x - 9, y, x + 9, y, 0.6f, c);
+    tft.drawWideLine(x, y - 9, x, y + 9, 0.6f, c);
+  };
+  tft.fillScreen(TFT_BLACK);
+  tft.setFont(&ukFont);
+  tft.setTextDatum(middle_center);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE);
+  tft.drawString("Торкнись центру хрестика", 160, 108);
+  tft.drawString("і тримай, поки він не зникне", 160, 131);
+  for (int n = 0; n < N; n++) {
+    X[n] = 16 + n % 5 * 72;
+    Y[n] = 16 + n / 5 * 69;
+    cross(X[n], Y[n], TFT_WHITE);
+    double sumA = 0, sumB = 0;
+    int count = 0;
+    uint32_t since = 0;
+    while (count < 150) {
+      if (millis() - started > 240000) { touchDone = 1; return; }          // nobody is there
+      if (!readRaw(a, b) || fingerSoft > 25) { since = count = sumA = sumB = 0; }
+      else if (!since) since = millis();
+      else if (millis() - since > 250) { sumA += a; sumB += b; count++; }  // the first moment is not exact
+      delay(1);
+    }
+    a = sumA / count; b = sumB / count;
+    touchTerms(a, b, t[n]);
+    use[n] = true;
+    Serial.printf("cross %d at %d %d: %.1f %.1f, softness %.1f\n", n + 1, (int)X[n], (int)Y[n], a, b, fingerSoft);
+    cross(X[n], Y[n], TFT_GREEN);
+    for (uint32_t away = millis(); millis() - away < 250; delay(2)) if (readRaw(a, b)) away = millis();
+    tft.fillRect(X[n] - 12, Y[n] - 12, 25, 25, TFT_BLACK);
+  }
+  float now[12], error = 0;
+  for (int round = 0; round < 4; round++) {                      // up to 3 bad touches are thrown away
+    if (!solveTouch(t, X, use, N, now) || !solveTouch(t, Y, use, N, now + 6)) { error = 99; break; }
+    int worst = 0, n = 0;
+    float most = 0, sum = 0;
+    for (int k = 0; k < N; k++) {
+      float x = 0, y = 0;
+      for (int i = 0; i < 6; i++) { x += now[i] * t[k][i]; y += now[6 + i] * t[k][i]; }
+      float e = hypotf(x - X[k], y - Y[k]);
+      if (round == 0) Serial.printf("cross %d: off by %.1f %.1f\n", k + 1, x - X[k], y - Y[k]);
+      if (use[k]) { sum += e * e; n++; if (e > most) { most = e; worst = k; } }
+    }
+    error = sqrtf(sum / n);
+    if (most < 7 || round == 3) break;
+    use[worst] = false;
+  }
+  Serial.printf("touch: average mistake %.1f pixels. ", error);
+  for (int k = 0; k < 12; k++) Serial.printf("%.2f ", now[k]);
+  Serial.println();
+  if (error < 6) {
+    memcpy(touchMap, now, sizeof(touchMap));
+    prefs.putBytes("touch", touchMap, sizeof(touchMap));
+    touchDone = 10 + error * 10;
+  } else touchDone = 1;
 }
 
 void showMsg(const char* line1, const char* line2) {
@@ -357,7 +514,10 @@ volatile bool newMsg = false;     // Telegram task -> loop: "a message arrived"
 volatile bool sendHeart = false;  // loop -> Telegram task: "she tapped"
 volatile bool readNotify = false; // loop -> Telegram task: "she opened the message"
 volatile bool sendLove = false;   // loop -> Telegram task: "she pressed the heart button"
+volatile uint8_t sayNow = 0;      // loop -> Telegram task: her quick answers that wait (bit 0 = SAY[0], bit 1 = SAY[1]...)
 volatile bool introNow = false;   // Telegram task -> loop: play the opening now
+volatile uint8_t drawings = 0;    // loop -> Telegram task: her drawings that wait in the storage (bit 0 = /d0, 1 = /d1, 2 = /d2)
+const char* const EDGE = "----LoveClockDrawing7d93b1c5";       // stands between the parts of a request with a picture
 
 // ---------- photos ----------
 // Every photo has its own number that never changes: photo 7 is the file /p7.jpg, and /i7.txt keeps its
@@ -491,6 +651,44 @@ bool tgSend(const char* text) {
   return tgRequest("sendMessage", body, answer) == 200;
 }
 
+// one of her quick answers: it waits here (and in the permanent storage) until Telegram has it
+void sayAdd(int k) {
+  portENTER_CRITICAL(&photoLock);                 // both processor cores change this number
+  sayNow = sayNow | 1 << k;
+  portEXIT_CRITICAL(&photoLock);
+  prefs.putInt("say", sayNow);
+}
+void sayDone(int k) {
+  portENTER_CRITICAL(&photoLock);
+  sayNow = sayNow & ~(1 << k);
+  portEXIT_CRITICAL(&photoLock);
+  prefs.putInt("say", sayNow);
+}
+
+// send one of her drawings. The file already looks exactly like Telegram wants the whole request (see saveSketch)
+void sendDrawing() {
+  int k = drawings & 1 ? 0 : drawings & 2 ? 1 : 2, code = 0;
+  char path[8];
+  snprintf(path, sizeof(path), "/d%d", k);
+  File f = LittleFS.open(path, "r");
+  if (f && f.size() > 500) {
+    String url = String("https://api.telegram.org/bot") + BOT_TOKEN + "/sendPhoto";              // never print this!
+    if (!tgHttp.begin(tgClient, url)) return;
+    tgHttp.addHeader("Content-Type", String("multipart/form-data; boundary=") + EDGE);
+    code = tgHttp.sendRequest("POST", &f, f.size());
+    if (code > 0) tgHttp.getString();
+    tgHttp.end();
+    if (code < 0) tgClient.stop();
+  }
+  if (f) f.close();
+  Serial.printf("drawing sent: %d\n", code);
+  if (code != 200 && code != 400 && code != 0) return;           // no connection: try again in 2 seconds
+  LittleFS.remove(path);                                         // (400 = Telegram can't read it, so don't try forever)
+  portENTER_CRITICAL(&photoLock);
+  drawings = drawings & ~(1 << k);
+  portEXIT_CRITICAL(&photoLock);
+}
+
 // put a message into msgBuf for loop()
 void deliver(const String& text) {
   while (newMsg) vTaskDelay(pdMS_TO_TICKS(50));   // loop() is still taking the previous one
@@ -611,6 +809,7 @@ bool sendMenu() {
     "{\"command\":\"day\",\"description\":\"Показати інший день на 5 хвилин\"},"
     "{\"command\":\"photos\",\"description\":\"Показати всі фото на годиннику\"},"
     "{\"command\":\"remove\",\"description\":\"Видалити фото\"},"
+    "{\"command\":\"touch\",\"description\":\"Налаштувати дотик (20 хрестиків)\"},"
     "{\"command\":\"intro\",\"description\":\"Показати заставку зараз\"},"
     "{\"command\":\"gift\",\"description\":\"Підготувати як подарунок\"}]}";
   String answer;
@@ -962,6 +1161,9 @@ void command(const String& c) {
   } else if (c == "/intro") {
     introNow = true;
     tgSend("🎬 Показую заставку");
+  } else if (c == "/touch") {
+    touchAsk = true;
+    tgSend("🎯 На годиннику будуть 20 хрестиків. Візьми щось тонке і не гостре (кришечку від ручки), торкнись центру кожного і тримай, поки він не зникне");
   } else if (c == "/reason") {
     askedReason = true;
     tgSend("✍️ Напиши нагадування наступним повідомленням (до 180 символів)");
@@ -1002,7 +1204,7 @@ void command(const String& c) {
   } else {
     static char reply[1100];
     snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/reason – маленьке нагадування\n/reasons – які ще чекають\n/add_special_day – додати особливий день\n/write_text_to_day – змінити текст дня\n/special_days – усі особливі дні\n/gift – підготувати як подарунок\n"
-             "/intro – показати заставку зараз\n/day 13.01 – показати інший день на 5 хвилин\n/meet 02.01 – відлік до зустрічі\n/photos – усі фото, і як їх видалити\n\nФото: %d", (int)photoCount);
+             "/intro – показати заставку зараз\n/day 13.01 – показати інший день на 5 хвилин\n/meet 02.01 – відлік до зустрічі\n/photos – усі фото, і як їх видалити\n/touch – налаштувати дотик\n\nФото: %d", (int)photoCount);
     tgSend(reply);
   }
 }
@@ -1112,6 +1314,15 @@ void telegramTask(void*) {
       if (sendHeart && tgSend("Аліска думає про тебе ❤️")) sendHeart = false;
       if (sendLove && tgSend("Аліска надіслала тобі сердечко ❤️")) sendLove = false;
       if (reasonRead && tgSend("Аліска прочитала твоє маленьке нагадування ❤️")) reasonRead = false;
+      for (int k = 0; k < 6; k++)
+        if (sayNow & 1 << k && tgSend(SAY[k].message)) sayDone(k);
+      if (drawings) sendDrawing();
+      if (touchDone) {
+        char text[240];
+        if (touchDone == 1) snprintf(text, sizeof(text), "⚠️ Не вийшло. Візьми щось тонке, торкайся точно центру і спробуй ще раз: /touch");
+        else snprintf(text, sizeof(text), "✅ Дотик налаштовано. Середня похибка: %d.%d пікселя", (touchDone - 10) / 10, (touchDone - 10) % 10);
+        if (tgSend(text)) touchDone = 0;
+      }
       if (!menuSent) menuSent = sendMenu();
       more = tgCheckMessages();
     }
@@ -1284,6 +1495,10 @@ int miniX[MINIS], miniY[MINIS], miniPlace[MINIS];
 const uint8_t MINI_C[3] = {255, 72, 104};
 
 // compare the hearts with the list: remove old ones, add new ones in random free places. true = something changed
+char noteStr[64];                 // a short message in place of the counter
+uint32_t noteAt = 0;              // since when it is there, 0 = no message
+bool miniSeen(int m) { return miniId[m] >= 0 && !(noteAt && miniPlace[m] % 4 == 3); }        // the bottom ones make room for it
+
 bool updateMinis() {
   static uint32_t seen = 0;
   if (seen == reasonVersion) return false;
@@ -1329,7 +1544,7 @@ void drawMini(LGFX_Sprite& g, int m, int x, int y) {
 void drawMinisOnly() {
   static LGFX_Sprite box(&tft);
   for (int m = 0; m < MINIS; m++) {
-    if (miniId[m] < 0) continue;
+    if (!miniSeen(m)) continue;
     if (!box.getBuffer()) { box.setColorDepth(16); if (!box.createSprite(46, 38)) return; }
     box.fillSprite(rgb(bgC));
     drawMini(box, m, 23, 14);
@@ -1342,7 +1557,7 @@ void drawMinisOnly() {
 int miniAt(int x, int y) {
   int best = -1, bestDist = 36 * 36;
   for (int m = 0; m < MINIS; m++) {
-    if (miniId[m] < 0) continue;
+    if (!miniSeen(m)) continue;
     int dx = x - miniX[m], dy = y - miniY[m] - 5, dist = dx * dx + dy * dy;
     if (dist < bestDist) { bestDist = dist; best = m; }
   }
@@ -1393,8 +1608,8 @@ void drawRain(int top) {
   }
 }
 
-// ---------- settings: she swipes down to open them ----------
-const int P_TILES = 0, P_TIMER = 1, P_WATCH = 2, P_LIGHT = 3, P_WIFI = 4;
+// ---------- settings: she swipes down to open them. Quick answers: she swipes up ----------
+const int P_TILES = 0, P_TIMER = 1, P_WATCH = 2, P_LIGHT = 3, P_WIFI = 4, P_SAY = 5;
 int setPage = P_TILES;
 bool setOpen = false;             // open (or opening)
 float setE = 0;                   // 0 = hidden above the screen, 1 = covers the whole screen
@@ -1403,6 +1618,8 @@ int timerSet = 5 * 60;            // the timer is set to this many seconds
 int timerUnit = 1;                // what + and - change: 0 = hours, 1 = minutes, 2 = seconds
 int32_t timerLeft = 5 * 60000;    // milliseconds left while it is paused
 uint32_t timerDue = 0, watchStart = 0, watchSum = 0;
+int sayLit = -1;                  // the quick answer she has just tapped: it lights up for a moment
+uint32_t sayAt = 0;               // when
 int dayLight = 200;               // screen brightness right now
 int lightUser = 0;                // 0 = automatic, otherwise the brightness she chose
 bool fingerDown = false;          // for the buttons: is a finger on the screen, and where did it land?
@@ -1494,6 +1711,11 @@ void icon(int kind, int x, int y, uint16_t c, uint16_t bg) {
       for (int r = 17; r >= 7; r -= 5) strip.fillArc(x, y + 9, r, r - 2, 225, 315, c);
       strip.fillSmoothCircle(x, y + 8, 2, c);
       break;
+    case 6:                                                      // a pencil
+      strip.drawWideLine(x - 4, y + 4, x + 6, y - 6, 3.4f, c);
+      strip.drawWideLine(x - 10, y + 10, x - 6, y + 6, 1.2f, c);
+      strip.drawWideLine(x + 1, y - 5, x + 5, y - 1, 0.8f, bg);
+      break;
   }
 }
 
@@ -1536,6 +1758,23 @@ void drawSettings(int oy) {
   strip.setTextSize(1);
   strip.setTextDatum(middle_center);
 
+  if (setPage == P_SAY) {                                        // quick answers
+    strip.fillSmoothRoundRect(136, 3 + oy, 48, 4, 2, soft);      // pull down here to close
+    label("Сказати Ігорю", 160, 22 + oy, white);
+    strip.drawWideLine(293, 16 + oy, 304, 27 + oy, 1.2f, soft);  // the x
+    strip.drawWideLine(304, 16 + oy, 293, 27 + oy, 1.2f, soft);
+    auto tile = [&](const char* text, int x, int y, int w, int h, bool on) {
+      if (y + oy > STRIP_H || y + h + oy < 0) return;            // not in this strip
+      uint16_t back = blend(on ? topC : cardC, WHITE_C, fingerDown && inside(x, y, w, h) ? 0.25f : 0);
+      strip.fillSmoothRoundRect(x, y + oy, w, h, 16, back);
+      label(text, x + w / 2, y + h / 2 + oy, on ? bg : white);
+    };
+    for (int k = 0; k < 6; k++) tile(SAY[k].text, 6 + k % 2 * 157, 40 + k / 2 * 49, 151, 44, k == sayLit);
+    tile("", 6, 189, 308, 45, false);
+    icon(6, 100, 211 + oy, rgb(topC), card);
+    label("Намалювати", 172, 211 + oy, white);
+    return;
+  }
   if (setPage == P_TILES) {
     label("Налаштування", 160, 15 + oy, white);
     strip.drawWideLine(293, 9 + oy, 304, 20 + oy, 1.2f, soft);   // the x
@@ -1625,6 +1864,11 @@ void drawSettings(int oy) {
 bool meetToday = false;           // today is the day of the meeting
 bool showMeet = false;            // the bottom line shows the countdown now, not the days together
 
+void showNote(const char* text) {
+  snprintf(noteStr, sizeof(noteStr), "%s", text);
+  noteAt = millis();
+}
+
 // draw the part of the screen that starts at row "top"
 void drawStrip(int top) {
   if (setE >= 1) {                                    // only the settings are visible
@@ -1648,14 +1892,15 @@ void drawStrip(int top) {
     if (strip.textWidth(dateStr) > 310) strip.setFont(&smallFont);   // a long text: the smaller font
     strip.drawString(dateStr, 160, 190 - top);
     strip.setFont(&ukFont);
-    strip.drawString(showMeet && meetStr[0] ? meetStr : daysStr, 160, 213 - top);
+    strip.drawString(noteAt ? noteStr : showMeet && meetStr[0] ? meetStr : daysStr, 160, 213 - top);
   }
 
   if (e < 0.2f && uiA >= 1)
     for (int m = 0; m < MINIS; m++)
-      if (miniId[m] >= 0 && miniY[m] + 24 >= top && miniY[m] - 14 < top + STRIP_H) drawMini(strip, m, miniX[m], miniY[m] - top);
+      if (miniSeen(m) && miniY[m] + 24 >= top && miniY[m] - 14 < top + STRIP_H) drawMini(strip, m, miniX[m], miniY[m] - top);
   if (e < 0.2f && uiA >= 1) {
-    strip.fillSmoothRoundRect(136, 3 - top, 48, 4, 2, blend(bgC, WHITE_C, 0.35f));   // pull down here
+    strip.fillSmoothRoundRect(136, 3 - top, 48, 4, 2, blend(bgC, WHITE_C, 0.35f));   // pull down here: settings
+    strip.fillSmoothRoundRect(136, 233 - top, 48, 4, 2, blend(bgC, WHITE_C, 0.35f)); // pull up here: quick answers
     if (timerRun || watchRun) {                       // the timer or the stopwatch is working: a small label
       char t[12];
       minSec(timerRun ? timerNow() + 999 : watchNow(), t, sizeof(t));
@@ -1722,7 +1967,7 @@ void drawStrip(int top) {
 
   heart.pushSprite(&strip, (int)lerpf(160, 35, e) - HW / 2, (int)lerpf(66, 28, e) - HH / 2 - top, bg);
   if (e >= 0.5f) drawRain(top);                       // in front of the card
-  if (setE > 0) drawSettings((int)((setE - 1) * 240) - top);     // the settings slide over everything
+  if (setE > 0) drawSettings((int)((setPage == P_SAY ? 1 - setE : setE - 1) * 240) - top);     // slides over everything
   strip.pushSprite(0, top);
   tft.waitDMA();      // it is sent in the background: wait, or the next strip would overwrite it
 }
@@ -2486,6 +2731,826 @@ void reasonLoop() {
   if (ms - reasonAt > 300000) closeReason();                     // forgotten for 5 minutes
 }
 
+// ---------- she draws for Ihor: swipe up ----------
+// Every line is remembered as points. The picture in the memory (the "page") is made from these points whenever we need it:
+// the whole sheet, a magnified part of it, or a piece of the big picture for Telegram.
+const int SHEET_W = 320, SHEET_H = 192;                          // the buttons are below the sheet
+const uint8_t PEN[5][3] = {{14, 10, 16}, {255, 255, 255}, {255, 92, 122}, {255, 206, 84}, {96, 190, 255}};   // the sheet and 4 pens
+const float PEN_R = 2.4f, ERASER_R = 10;                         // how thick they are (half of it, in pixels)
+const float ZOOM = 2.5f;                                         // the magnifier
+bool sketchOn = false;            // the page is open
+bool sketchEmpty = true;
+int sketchPen = 2, lastPen = 2;   // 1..4 = colour, 0 = eraser
+uint16_t sketchLook[16];          // the colour of every value on the screen
+int sendLook = 0;                 // the send button: 0 = plane, 1 = "wait", 2 = "it did not work"
+bool zoomPick = false;            // the magnifier waits for a tap on the sheet
+
+// ----- the page -----
+// A point takes half a byte: 0 = empty, 1..12 = one of 4 colours and how strong it is (3 steps): the weak points at the edge
+// make a line look smooth. The page lives in the memory of the heart and the strip, which are free while she draws.
+int pageW = SHEET_W, pageH = SHEET_H;
+float pageX = 0, pageY = 0, pageZoom = 1;                        // which part of the sheet it shows, and how big
+int clipX0, clipY0, clipX1, clipY1;                              // draw only inside this part of the page
+bool sketchQuiet = false;                                        // true = draw only in the memory, not on the screen
+
+uint8_t* pageRow(int y) {
+  int line = pageW / 2, first = 25600 / line;                    // so many rows fit into the memory of the heart
+  return y < first ? (uint8_t*)heart.getBuffer() + y * line : (uint8_t*)strip.getBuffer() + (y - first) * line;
+}
+void clipAll() { clipX0 = clipY0 = 0; clipX1 = pageW - 1; clipY1 = pageH - 1; }
+LGFX_Sprite& sketchCanvas(int h) {                               // a small picture in the free part of the strip's memory
+  static LGFX_Sprite s(&tft);
+  s.setBuffer((uint8_t*)strip.getBuffer() + 5120, 320, h, 16);
+  return s;
+}
+
+#pragma GCC push_options
+#pragma GCC optimize ("O2")
+int lineTool = 2;                 // the pen of the line that is being drawn now...
+float lineR = PEN_R;              // ...and how thick it is
+// a piece of line with round ends, from one place of the sheet to another
+void sketchLine(float x0, float y0, float x1, float y1) {
+  float z = pageZoom, r = lineR * z;
+  x0 = (x0 + 0.5f - pageX) * z - 0.5f; y0 = (y0 + 0.5f - pageY) * z - 0.5f;          // now in points of the page
+  x1 = (x1 + 0.5f - pageX) * z - 0.5f; y1 = (y1 + 0.5f - pageY) * z - 0.5f;
+  float left = x0 < x1 ? x0 : x1, right = x0 < x1 ? x1 : x0, top = y0 < y1 ? y0 : y1, bottom = y0 < y1 ? y1 : y0;
+  if (right + r + 2 < clipX0 || left - r - 2 > clipX1 || bottom + r + 2 < clipY0 || top - r - 2 > clipY1) return;
+  int xa = left - r - 1, xb = right + r + 2, ya = top - r - 1, yb = bottom + r + 2;
+  if (xa < clipX0) xa = clipX0;
+  if (xb > clipX1) xb = clipX1;
+  if (ya < clipY0) ya = clipY0;
+  if (yb > clipY1) yb = clipY1;
+  if (xa > xb || ya > yb) return;
+  float dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy, part = len2 > 0 ? 1 / len2 : 0;
+  float in2 = r > 0.5f ? (r - 0.5f) * (r - 0.5f) : 0, out2 = (r + 0.5f) * (r + 0.5f);
+  uint16_t out[320];
+  if (!sketchQuiet) { tft.startWrite(); tft.setAddrWindow(xa, ya, xb - xa + 1, yb - ya + 1); }
+  for (int y = ya; y <= yb; y++) {
+    uint8_t* row = pageRow(y);
+    for (int x = xa; x <= xb; x++) {
+      uint8_t* p = row + x / 2;
+      int old = x & 1 ? *p & 15 : *p >> 4, now = old;
+      float t = ((x - x0) * dx + (y - y0) * dy) * part;          // the nearest place on the line...
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      float ex = x - x0 - t * dx, ey = y - y0 - t * dy, d2 = ex * ex + ey * ey;      // ...and how far it is
+      if (d2 < out2) {
+        int strong = d2 <= in2 ? 3 : (int)((r + 0.5f - sqrtf(d2)) * 3 + 0.5f);       // 0..3: how much of this point is covered
+        if (!lineTool) { if (strong > 1) now = 0; }
+        else if (old == 0 || (old - 1) / 3 == lineTool - 1) {                        // empty, or the same colour: the stronger one
+          int before = old ? (old - 1) % 3 + 1 : 0;
+          if (strong > before) now = (lineTool - 1) * 3 + strong;
+        }
+        else if (strong > 1) now = (lineTool - 1) * 3 + 3;                           // over another colour
+        if (now != old) *p = x & 1 ? (*p & 0xF0) | now : (*p & 15) | now << 4;
+      }
+      if (!sketchQuiet) out[x - xa] = sketchLook[now];
+    }
+    if (!sketchQuiet) tft.writePixels((const lgfx::swap565_t*)out, xb - xa + 1);
+  }
+  if (!sketchQuiet) tft.endWrite();
+}
+
+// a smooth curve from a to c that bends towards b
+void sketchCurve(float ax, float ay, float bx, float by, float cx, float cy) {
+  int n = 1 + (fabsf(cx - ax) + fabsf(cy - ay)) * (pageZoom > 3 ? 0.4f : 0.22f);
+  float x = ax, y = ay;
+  for (int k = 1; k <= n; k++) {
+    float t = (float)k / n, u = 1 - t;
+    float x2 = u * u * ax + 2 * u * t * bx + t * t * cx, y2 = u * u * ay + 2 * u * t * by + t * t * cy;
+    sketchLine(x, y, x2, y2);
+    x = x2; y = y2;
+  }
+}
+
+// a line = the pen goes down, moves from point to point, goes up. It runs through the middles between the points: so it is round
+float penX, penY, midX, midY;
+void penDown(int tool, bool fine, float x, float y) {
+  lineTool = tool;
+  lineR = (tool ? PEN_R : ERASER_R) / (fine ? ZOOM : 1);         // under the magnifier the lines are thinner
+  penX = midX = x;
+  penY = midY = y;
+  sketchLine(x, y, x, y);
+}
+void penMove(float x, float y) {
+  float nx = (penX + x) / 2, ny = (penY + y) / 2;
+  sketchCurve(midX, midY, penX, penY, nx, ny);
+  midX = nx; midY = ny;
+  penX = x; penY = y;
+}
+void penUp() { sketchLine(midX, midY, penX, penY); }
+
+// ----- the memory of all lines -----
+// A point is one number: x (13 bits, 1/16 of a pixel) | y (12 bits) | kind (3 bits) | fine (1 bit: drawn under the magnifier)
+// kind: 0 = the line goes on, 1..4 = a new line with this pen, 5 = a new line with the eraser, 6 = everything was cleared
+uint32_t* dots = nullptr;
+const int MAX_DOTS = 4000;
+int dotCount = 0;
+bool dotsFull = false;            // too many lines (she needs to draw for a long time to get here)
+
+int dotKind(int k) { return dots[k] >> 25 & 7; }
+bool dotFine(int k) { return dots[k] >> 28 & 1; }
+float dotX(int k) { return (dots[k] & 0x1FFF) / 16.0f; }
+float dotY(int k) { return (dots[k] >> 13 & 0xFFF) / 16.0f - 8; }
+void remember(int kind, bool fine, float x, float y) {
+  if (dotCount >= MAX_DOTS) { dotsFull = true; return; }
+  uint32_t a = constrain(x, 0.0f, 319.0f) * 16, b = (constrain(y, -8.0f, 200.0f) + 8) * 16;
+  dots[dotCount++] = a | b << 13 | (uint32_t)kind << 25 | (uint32_t)fine << 28;
+}
+bool canGoBack() { return dotCount > 0; }
+
+// make the page again from the remembered points, but only inside the clip part. Nothing is shown yet
+void drawDots() {
+  for (int y = clipY0; y <= clipY1; y++) {
+    uint8_t* row = pageRow(y);
+    for (int x = clipX0; x <= clipX1; x++)
+      if (!(x & 1) && x < clipX1) row[x++ / 2] = 0;              // two points at once
+      else row[x / 2] &= x & 1 ? 0xF0 : 0x0F;
+  }
+  int from = 0;
+  for (int k = 0; k < dotCount; k++) if (dotKind(k) == 6) from = k + 1;               // before that everything was cleared
+  sketchEmpty = sketchQuiet = true;
+  for (int k = from; k < dotCount; k++) {
+    int kind = dotKind(k);
+    if (kind) {
+      if (k > from) penUp();
+      penDown(kind % 5, dotFine(k), dotX(k), dotY(k));
+      if (kind < 5) sketchEmpty = false;
+    } else penMove(dotX(k), dotY(k));
+  }
+  if (dotCount > from) penUp();
+  sketchQuiet = false;
+}
+void showPage() {                                                // the clip part of the page goes to the screen
+  uint16_t out[320];
+  tft.startWrite();
+  tft.setAddrWindow(clipX0, clipY0, clipX1 - clipX0 + 1, clipY1 - clipY0 + 1);
+  for (int y = clipY0; y <= clipY1; y++) {
+    const uint8_t* row = pageRow(y);
+    for (int x = clipX0; x <= clipX1; x++) out[x - clipX0] = sketchLook[x & 1 ? row[x / 2] & 15 : row[x / 2] >> 4];
+    tft.writePixels((const lgfx::swap565_t*)out, clipX1 - clipX0 + 1);
+  }
+  tft.endWrite();
+}
+
+// ----- when the finger goes up, the whole line gets nicer -----
+// While she draws, the pen knows only the past. Now we know the whole line, so we can smooth it from both sides.
+// An almost straight line becomes straight, an almost round circle becomes round. Everything else is only smoothed.
+const bool SHAPE_HELP = true;     // false = only smooth
+struct LineHelper {
+  struct Pt { float x, y; };
+  Pt *a = nullptr, *g = nullptr, *h = nullptr;                   // the points, and two places to work
+  int m = 0;                                                     // how many points...
+  float d = 1, len = 0;                                          // ...the distance between them, the length of the line
+  const char* did = "nothing";
+
+  static float dist(const Pt& p, const Pt& q) { return sqrtf((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)); }
+
+  // The way from point k to the next one, in small steps. If the glass has lost the finger for a moment, there is a gap: then
+  // we look where the line came from and where it went on, and close the gap with a curve
+  static const int STEPS = 12;
+  int way(int first, int k, float scale, Pt* out) {
+    auto at = [&](int i) { return Pt{dotX(i) * scale, dotY(i) * scale}; };
+    auto towards = [](Pt p, Pt q) { float s = dist(p, q); return s > 0 ? Pt{(q.x - p.x) / s, (q.y - p.y) / s} : Pt{0, 0}; };
+    Pt p = at(k), q = at(k + 1);
+    float s = dist(p, q);
+    out[0] = p; out[1] = q;
+    if (s < 9) return 1;
+    int i = k, j = k + 1;
+    while (i > first && dist(at(i), p) < 9) i--;
+    while (j + 1 < dotCount && dist(at(j), q) < 9) j++;
+    if (dist(at(i), p) < 4 || dist(at(j), q) < 4) return 1;      // too little is known about one side
+    Pt u = towards(at(i), p), v = towards(q, at(j)), c = towards(p, q);
+    if (u.x * c.x + u.y * c.y < 0.1f || v.x * c.x + v.y * c.y < 0.1f) return 1;      // a corner: stay straight
+    float turn = fabsf(atan2f(u.x * v.y - u.y * v.x, u.x * v.x + u.y * v.y)), z = cosf(turn / 4), pull = s / (z * z);
+    for (int n = 1; n <= STEPS; n++) {
+      float t = (float)n / STEPS, t2 = t * t, t3 = t2 * t;
+      float h0 = 2 * t3 - 3 * t2 + 1, h1 = (t3 - 2 * t2 + t) * pull, h2 = 3 * t2 - 2 * t3, h3 = (t3 - t2) * pull;
+      out[n] = {h0 * p.x + h1 * u.x + h2 * q.x + h3 * v.x, h0 * p.y + h1 * u.y + h2 * q.y + h3 * v.y};
+    }
+    return STEPS;
+  }
+
+  bool load(int first, float scale) {                            // the remembered points -> points with equal distances
+    int n = dotCount - first;
+    Pt w[STEPS + 1];
+    len = 0;
+    for (int k = first; k + 1 < dotCount; k++) for (int c = way(first, k, scale, w), i = 0; i < c; i++) len += dist(w[i], w[i + 1]);
+    if (n < 4 || len < 10) return false;
+    m = min(300, max(8, (int)(len / 1.5f) + 1));
+    d = len / (m - 1);
+    a = (Pt*)malloc(m * sizeof(Pt) * 3);
+    if (!a) return false;
+    g = a + m; h = g + m;
+    float gone = 0;
+    int k = first, i = 0;
+    while (i < m && k + 1 < dotCount) {
+      int c = way(first, k, scale, w);
+      for (int e = 0; e < c; e++) {
+        Pt p = w[e], q = w[e + 1];
+        float s = dist(p, q);
+        while (i < m && i * d <= gone + s) { float t = s > 0 ? (i * d - gone) / s : 0; a[i++] = {p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t}; }
+        gone += s;
+      }
+      k++;
+    }
+    while (i < m) a[i++] = {dotX(dotCount - 1) * scale, dotY(dotCount - 1) * scale};
+    return true;
+  }
+  // every point becomes the average of its neighbours, the near ones count more. Behind the ends the line goes on like in a mirror
+  void soften(const Pt* from, Pt* to, int n, float width) {
+    float w[64], all = 0;
+    int r = min(min((int)(3 * width + 1), n - 1), 63);
+    for (int i = 0; i <= r; i++) { w[i] = expf(-0.5f * i * i / (width * width)); all += i ? 2 * w[i] : w[i]; }
+    for (int i = 0; i < n; i++) {
+      float x = from[i].x * w[0], y = from[i].y * w[0];
+      for (int k = 1; k <= r; k++) {
+        Pt p = i - k >= 0 ? from[i - k] : Pt{2 * from[0].x - from[k - i].x, 2 * from[0].y - from[k - i].y};
+        Pt q = i + k < n ? from[i + k] : Pt{2 * from[n - 1].x - from[2 * n - 2 - i - k].x, 2 * from[n - 1].y - from[2 * n - 2 - i - k].y};
+        x += (p.x + q.x) * w[k];
+        y += (p.y + q.y) * w[k];
+      }
+      to[i] = {x / all, y / all};
+    }
+  }
+  void smooth(int from, int n, float share, float most) {        // softened twice, so that round things do not shrink
+    if (n < 6) return;
+    float width = min(most, max(2.5f, (n - 1) * d / share)) / d;
+    soften(a + from, g, n, width);
+    soften(g, h, n, width);
+    for (int i = 1; i < n - 1; i++) a[from + i] = {2 * g[i].x - h[i].x, 2 * g[i].y - h[i].y};
+  }
+  static float bend(const Pt* p, int i, int k) {                 // how much does the line turn here? In degrees
+    float ux = p[i].x - p[i - k].x, uy = p[i].y - p[i - k].y, vx = p[i + k].x - p[i].x, vy = p[i + k].y - p[i].y;
+    return atan2f(ux * vy - uy * vx, ux * vx + uy * vy) * 57.29578f;
+  }
+
+  // ----- almost straight? Then only two points stay -----
+  bool isStraight() {
+    int from = m * 0.12f, to = m * 0.88f;                        // the ends don't count: there are often small hooks
+    float cx = 0, cy = 0, xx = 0, xy = 0, yy = 0;
+    int n = to - from + 1;
+    for (int i = from; i <= to; i++) { cx += a[i].x / n; cy += a[i].y / n; }
+    for (int i = from; i <= to; i++) { float x = a[i].x - cx, y = a[i].y - cy; xx += x * x; xy += x * y; yy += y * y; }
+    float angle = 0.5f * atan2f(2 * xy, xx - yy), ex = cosf(angle), ey = sinf(angle);
+    float off = 0, lo = 1e9, hi = -1e9;
+    for (int i = from; i <= to; i++) off = max(off, fabsf((a[i].y - cy) * ex - (a[i].x - cx) * ey));
+    for (int i = 0; i < m; i++) { float s = (a[i].x - cx) * ex + (a[i].y - cy) * ey; lo = min(lo, s); hi = max(hi, s); }
+    float l = hi - lo;
+    if (l < 36 || len > l * 1.25f || off > 0.03f * l + 0.35f) return false;
+    cx += ex * (lo + hi) / 2; cy += ey * (lo + hi) / 2;          // the middle
+    float near = roundf(angle / (PI / 2)) * (PI / 2);
+    if (fabsf(angle - near) < 0.13f) { ex = cosf(near); ey = sinf(near); }           // almost level or upright (7 degrees): make it exact
+    if (ex * (a[m - 1].x - a[0].x) + ey * (a[m - 1].y - a[0].y) < 0) { ex = -ex; ey = -ey; }
+    a[0] = {cx - ex * l / 2, cy - ey * l / 2};
+    a[1] = {cx + ex * l / 2, cy + ey * l / 2};
+    m = 2;
+    did = "straight";
+    return true;
+  }
+
+  // ----- almost a circle or an ellipse? -----
+  bool isRound() {
+    if (len < 36) return false;
+    int bi = 0, bj = m - 1;
+    float best = 1e9;
+    for (int i = 0; i <= m * 0.18f; i += 2)                      // where does the line close? The rest are only loose ends
+      for (int j = m * 0.6f; j < m; j += 2) {
+        float c = dist(a[i], a[j]) + 0.12f * d * (i + m - 1 - j);
+        if (c < best) { best = c; bi = i; bj = j; }
+      }
+    int n = bj - bi + 1;
+    const Pt* q = a + bi;
+    float p = (n - 1) * d, gap = dist(q[0], q[n - 1]);
+    if (p < 34 || gap > 0.13f * p) return false;
+    int k = max(1, (int)(5 / d));
+    soften(q, g, n, min(5.0f, max(2.5f, p / 20)) / d);
+    float turn = 0, corner = 0;
+    for (int i = k; i < n - k; i++) { float t = bend(g, i, k); corner = max(corner, fabsf(t)); if (i % k == 0) turn += t; }
+    turn = fabsf(turn);
+    if (turn < 230 || turn > 470 || corner > 78) return false;   // it must go around once and have no corners
+    // the best ellipse: x = x0 + a cos t + b sin t, y = y0 + c cos t + e sin t
+    float S[3][3] = {}, R[3][2] = {};
+    for (int i = 0; i < n; i++) {
+      float t = i * d / (p + gap) * 2 * PI, B[3] = {1, cosf(t), sinf(t)};
+      for (int u = 0; u < 3; u++) { for (int v = 0; v < 3; v++) S[u][v] += B[u] * B[v]; R[u][0] += B[u] * q[i].x; R[u][1] += B[u] * q[i].y; }
+    }
+    for (int u = 0; u < 3; u++)                                  // 3 equations, 3 unknowns, for x and for y
+      for (int v = 0; v < 3; v++) if (v != u) {
+        float f = S[v][u] / S[u][u];
+        for (int w = 0; w < 3; w++) S[v][w] -= f * S[u][w];
+        R[v][0] -= f * R[u][0]; R[v][1] -= f * R[u][1];
+      }
+    for (int u = 0; u < 3; u++) { R[u][0] /= S[u][u]; R[u][1] /= S[u][u]; }
+    float E = (R[1][0] + R[2][1]) / 2, F = (R[1][0] - R[2][1]) / 2, G = (R[1][1] + R[2][0]) / 2, H = (R[1][1] - R[2][0]) / 2;
+    float s1 = hypotf(E, H) + hypotf(F, G), s2 = fabsf(hypotf(E, H) - hypotf(F, G)), angle = (atan2f(H, E) + atan2f(G, F)) / 2;
+    float size = sqrtf(s1 * s2), sum = 0, most = 0;
+    if (s2 < 0.35f * s1) return false;
+    for (int i = 0; i < n; i++) {
+      float t = i * d / (p + gap) * 2 * PI;
+      float e = hypotf(q[i].x - R[0][0] - R[1][0] * cosf(t) - R[2][0] * sinf(t), q[i].y - R[0][1] - R[1][1] * cosf(t) - R[2][1] * sinf(t));
+      sum += e * e; most = max(most, e);
+    }
+    if (sqrtf(sum / n) > 0.115f * size || most > 0.27f * size) return false;
+    if (s2 > 0.8f * s1) { s1 = s2 = size; angle = 0; }           // a circle
+    float near = roundf(angle / (PI / 2)) * (PI / 2);
+    if (fabsf(angle - near) < 0.24f) angle = near;               // lies or stands
+    m = min(m, max(17, (int)(2 * PI * size / 4)));
+    for (int i = 0; i < m; i++) {
+      float t = i * 2 * PI / (m - 1), x = s1 * cosf(t), y = s2 * sinf(t);
+      a[i] = {R[0][0] + x * cosf(angle) - y * sinf(angle), R[0][1] + x * sinf(angle) + y * cosf(angle)};
+    }
+    did = "round";
+    return true;
+  }
+
+  void smoothParts() {                                           // corners stay corners: smooth only between them
+    soften(a, h, m, 2.0f / d);
+    int k = max(1, (int)(6 / d)), cuts[24], n = 0;
+    cuts[n++] = 0;
+    for (int i = k; i < m - k && n < 23; i++) {
+      float t = fabsf(bend(h, i, k));
+      if (t < 62 || i - cuts[n - 1] <= k) continue;
+      bool top = true;
+      for (int j = max(k, i - k); j <= min(m - k - 1, i + k); j++) if (fabsf(bend(h, j, k)) > t) top = false;
+      if (top) cuts[n++] = i;
+    }
+    cuts[n++] = m - 1;
+    for (int i = 0; i + 1 < n; i++) smooth(cuts[i], cuts[i + 1] - cuts[i] + 1, 16, 9);
+    did = "smooth";
+  }
+
+  void help(int first) {                                         // first = where the last line starts
+    int kind = dotKind(first);
+    bool fine = dotFine(first);
+    float scale = fine ? ZOOM : 1;                               // under the magnifier everything is bigger
+    if (kind < 1 || kind > 4 || dotsFull || !load(first, scale)) return;
+    bool shape = SHAPE_HELP && (isStraight() || isRound());
+    if (!shape) smoothParts();
+    int step = shape ? 1 : max(1, (int)(3 / d));                 // every 3 pixels is enough
+    dotCount = first;
+    for (int i = 0; i < m; i += step) remember(i ? 0 : kind, fine, a[i].x / scale, a[i].y / scale);
+    if ((m - 1) % step) remember(0, fine, a[m - 1].x / scale, a[m - 1].y / scale);
+    free(a);
+    a = nullptr;
+  }
+};
+#pragma GCC pop_options
+
+// the part of the page where the line from dot "first" to the end lies
+void clipLine(int first, float& x0, float& y0, float& x1, float& y1) {
+  for (int k = first; k < dotCount; k++) {
+    x0 = min(x0, dotX(k)); x1 = max(x1, dotX(k));
+    y0 = min(y0, dotY(k)); y1 = max(y1, dotY(k));
+  }
+}
+
+// the finger is up: make the last line nicer and draw this part of the page again
+void finishLine() {
+  int first = dotCount - 1;
+  while (first > 0 && !dotKind(first)) first--;
+  if (first < 0) return;
+  float x0 = 999, y0 = 999, x1 = -999, y1 = -999, r = ERASER_R + 1;
+  int before = dotCount - first;
+  uint32_t t0 = millis();
+  clipLine(first, x0, y0, x1, y1);
+  LineHelper helper;
+  helper.help(first);
+  clipLine(first, x0, y0, x1, y1);
+  clipX0 = max(0, (int)((x0 - r - pageX) * pageZoom)); clipX1 = min(pageW - 1, (int)((x1 + r - pageX) * pageZoom) + 1);
+  clipY0 = max(0, (int)((y0 - r - pageY) * pageZoom)); clipY1 = min(pageH - 1, (int)((y1 + r - pageY) * pageZoom) + 1);
+  if (clipX0 <= clipX1 && clipY0 <= clipY1) { drawDots(); showPage(); }
+  clipAll();
+  Serial.printf("line: %d points -> %d, %s, %u ms\n", before, dotCount - first, helper.did, (unsigned)(millis() - t0));
+}
+
+// ----- the buttons -----
+bool undoLook = false;            // how the arrow looks now
+void drawSketchTools() {
+  undoLook = canGoBack();
+  for (int part = 0; part < 2; part++) {
+    LGFX_Sprite& s = sketchCanvas(24);
+    int c = 24 - part * 24;                                      // the middle of the buttons
+    uint16_t back = rgb(bgC), card = rgb(cardC), white = TFT_WHITE, pale = blend(cardC, WHITE_C, 0.35f);
+    auto box = [&](int x, bool on) {                             // a small button; on = with a white frame
+      if (on) { s.fillSmoothRoundRect(x - 2, c - 18, 36, 36, 13, white); s.fillSmoothRoundRect(x, c - 16, 32, 32, 11, back); }
+      else s.fillSmoothRoundRect(x, c - 16, 32, 32, 11, card);
+    };
+    s.fillSprite(back);
+    s.fillSmoothCircle(20, c, 15, card);                         // the x
+    s.drawWideLine(15, c - 5, 25, c + 5, 1.4f, white);
+    s.drawWideLine(25, c - 5, 15, c + 5, 1.4f, white);
+    for (int k = 1; k <= 4; k++) {                               // the pens; a ring around the chosen one
+      int x = 26 + k * 26;
+      if (k == sketchPen) { s.fillSmoothCircle(x, c, 12, white); s.fillSmoothCircle(x, c, 10, back); s.fillSmoothCircle(x, c, 8, rgb(PEN[k])); }
+      else s.fillSmoothCircle(x, c, 9, rgb(PEN[k]));
+    }
+    box(148, !sketchPen);                                        // the eraser
+    s.drawWideLine(157, c + 6, 171, c - 8, 3.2f, tft.color565(255, 170, 190));
+    s.drawWideLine(157, c + 6, 161, c + 2, 3.6f, white);
+
+    box(184, false);                                             // one step back: a bent arrow
+    uint16_t arrow = undoLook ? white : pale;
+    s.drawWideLine(191, c - 4, 201, c - 4, 1.3f, arrow);
+    for (int k = 0; k < 6; k++) {
+      float a = k * PI / 6, b = (k + 1) * PI / 6;
+      s.drawWideLine(201 + 5.5f * sinf(a), c + 1.5f - 5.5f * cosf(a), 201 + 5.5f * sinf(b), c + 1.5f - 5.5f * cosf(b), 1.3f, arrow);
+    }
+    s.drawWideLine(201, c + 7, 194, c + 7, 1.3f, arrow);
+    s.drawWideLine(191, c - 4, 195.5f, c - 8.5f, 1.3f, arrow);
+    s.drawWideLine(191, c - 4, 195.5f, c + 0.5f, 1.3f, arrow);
+
+    bool big = pageZoom > 1;                                     // the magnifier: + or, when it is on, -
+    box(220, zoomPick || big);
+    s.drawWideLine(238, c + 2, 244, c + 8, 1.6f, white);
+    s.fillSmoothCircle(234, c - 2, 7, white);
+    s.fillSmoothCircle(234, c - 2, 5, zoomPick || big ? back : card);
+    s.drawWideLine(231.5f, c - 2, 236.5f, c - 2, 0.7f, white);
+    if (!big) s.drawWideLine(234, c - 4.5f, 234, c + 0.5f, 0.7f, white);
+
+    s.fillSmoothRoundRect(258, c - 17, 56, 34, 15, sketchEmpty ? card : rgb(topC));   // send: a paper plane
+    uint16_t ink = sketchEmpty ? pale : back;
+    if (sendLook == 1) for (int k = -1; k <= 1; k++) s.fillSmoothCircle(286 + k * 11, c, 3, ink);
+    else if (sendLook == 2) { s.drawWideLine(286, c - 9, 286, c + 2, 1.8f, ink); s.fillSmoothCircle(286, c + 8, 2, ink); }
+    else {
+      s.fillTriangle(273, c, 299, c - 10, 282, c + 3, ink);
+      s.fillTriangle(299, c - 10, 285, c + 5, 292, c + 10, ink);
+      s.drawWideLine(273, c, 299, c - 10, 0.7f, ink);            // these lines make the edges smooth
+      s.drawWideLine(273, c, 282, c + 3, 0.7f, ink);
+      s.drawWideLine(299, c - 10, 292, c + 10, 0.7f, ink);
+      s.drawWideLine(285, c + 5, 292, c + 10, 0.7f, ink);
+      s.fillTriangle(282, c + 5, 282, c + 11, 287, c + 8, ink);
+    }
+    s.pushSprite(0, SHEET_H + part * 24);
+    tft.waitDMA();
+  }
+}
+
+void sketchText(const char* text, int y) {                       // a pale text on the sheet. "" = only wipe this place
+  LGFX_Sprite& s = sketchCanvas(30);
+  s.fillSprite(rgb(PEN[0]));
+  if (text[0]) {
+    s.setFont(&ukFont);
+    s.setTextSize(1);
+    s.setTextDatum(middle_center);
+    s.setTextColor(blend(PEN[0], WHITE_C, 0.5f));
+    s.drawString(text, 160, 15);
+  }
+  s.pushSprite(0, y);
+  tft.waitDMA();
+}
+void showSheet() {                                               // everything again
+  clipAll();
+  drawDots();
+  showPage();
+  if (sketchEmpty && pageZoom <= 1) sketchText("Намалюй щось для Ігоря", 81);
+}
+
+void stepBack() {
+  if (!canGoBack()) return;
+  while (dotCount > 0 && !dotKind(--dotCount)) { }               // back to the start of the last line
+  dotsFull = false;
+  showSheet();
+}
+
+// what the page shows: the whole sheet, or a part around this place
+void setZoom(float zoom, float x, float y) {
+  pageZoom = zoom;
+  pageX = constrain(x - SHEET_W / zoom / 2, 0.0f, SHEET_W - SHEET_W / zoom);
+  pageY = constrain(y - SHEET_H / zoom / 2, 0.0f, SHEET_H - SHEET_H / zoom);
+  zoomPick = false;
+}
+
+bool sketchLift;                  // the finger that opened the page is still on the glass
+void openSketch() {
+  dots = (uint32_t*)malloc(MAX_DOTS * 4);
+  if (!dots) return;                                             // no memory now: next time
+  for (int v = 0; v < 16; v++) {
+    int pen = v && v < 13 ? (v - 1) / 3 + 1 : 0;
+    sketchLook[v] = __builtin_bswap16(blend(PEN[0], PEN[pen], pen ? ((v - 1) % 3 + 1) / 3.0f : 0));
+  }
+  dotCount = sendLook = 0;
+  dotsFull = false;
+  sketchPen = 2;
+  pageW = SHEET_W; pageH = SHEET_H;
+  setZoom(1, 0, 0);
+  sketchOn = sketchLift = true;
+  raining = false;
+  fadeLight(dayLight, 0);
+  showSheet();
+  drawSketchTools();
+  fadeLight(0, dayLight);
+}
+
+void closeSketch() {
+  free(dots);
+  dots = nullptr;
+  dotCount = 0;
+  sketchOn = false;
+}
+
+// ----- the drawing becomes a PNG file -----
+// PNG = pieces with a name and a checksum. The picture itself is packed with "deflate". Its full version is long, but a
+// drawing is mostly the same point again and again, so we need only one trick: "repeat the last byte n times".
+struct PngWriter {
+  File& f;
+  uint8_t piece[600];
+  int n = 4;                      // the first 4 bytes are the name of the piece
+  bool ok = true;
+  uint32_t bits = 0, sumA = 1, sumB = 0;
+  int bitCount = 0, last = -1, run = 0;
+
+  PngWriter(File& file) : f(file) { memcpy(piece, "IDAT", 4); }
+
+  void write(const void* p, size_t len) { if (f.write((const uint8_t*)p, len) != len) ok = false; }
+  void number(uint32_t v) { uint8_t b[4] = {(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v}; write(b, 4); }
+  void chunk(const uint8_t* p, int len) {                        // p = 4 letters of the name, then the data
+    uint32_t crc = 0xFFFFFFFF;
+    for (int i = 0; i < len; i++) {
+      crc ^= p[i];
+      for (int k = 0; k < 8; k++) crc = crc & 1 ? crc >> 1 ^ 0xEDB88320 : crc >> 1;
+    }
+    number(len - 4);
+    write(p, len);
+    number(~crc);
+  }
+  void out(uint8_t b) {
+    piece[n++] = b;
+    if (n == sizeof(piece)) { chunk(piece, n); n = 4; }
+  }
+  void put(uint32_t v, int count) {                              // a few bits
+    bits |= v << bitCount;
+    bitCount += count;
+    while (bitCount >= 8) { out(bits); bits >>= 8; bitCount -= 8; }
+  }
+  void code(uint32_t v, int count) {                             // the same, but the other way round
+    uint32_t r = 0;
+    for (int k = 0; k < count; k++) r |= (v >> k & 1) << (count - 1 - k);
+    put(r, count);
+  }
+  void symbol(int s) {                                           // the fixed code table of deflate
+    if (s < 144) code(48 + s, 8);
+    else if (s < 256) code(400 + s - 144, 9);
+    else if (s < 280) code(s - 256, 7);
+    else code(192 + s - 280, 8);
+  }
+  void repeat() {
+    if (run < 3) { while (run > 0) { symbol(last); run--; } return; }
+    int d = run - 3, extra = 0;
+    if (run == 258) symbol(285);
+    else {
+      while (d >> extra >= 8) extra++;
+      symbol(257 + extra * 4 + (d >> extra));
+      put(d & ((1 << extra) - 1), extra);
+    }
+    code(0, 5);                                                  // "from 1 byte before"
+    run = 0;
+  }
+  void add(uint8_t b) {                                          // one more byte of the picture
+    sumA += b; if (sumA >= 65521) sumA -= 65521;
+    sumB += sumA; if (sumB >= 65521) sumB -= 65521;
+    if (b == last) { if (++run == 258) repeat(); return; }
+    repeat();
+    symbol(b);
+    last = b;
+  }
+};
+
+// The big picture for Telegram: 4 times bigger than the sheet, drawn again from the remembered points, so it is really sharp.
+// It does not fit into the memory, so we make it in 16 pieces. The file also holds everything Telegram needs around the
+// picture, so later it can be sent as it is.
+bool saveSketch(const char* path) {
+  const int BIG = 4, W = SHEET_W * BIG, H = SHEET_H * BIG, PIECE = 48;
+  File f = LittleFS.open(path, "w");
+  if (!f) return false;
+  PngWriter* png = new PngWriter(f);
+  if (!png) { f.close(); return false; }
+  uint32_t t0 = millis();
+  char head[640];
+  int len = snprintf(head, sizeof(head),
+    "--%s\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n%s\r\n"
+    "--%s\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n🎨 Аліска намалювала це для тебе\r\n"
+    "--%s\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"drawing.png\"\r\nContent-Type: image/png\r\n\r\n",
+    EDGE, MY_CHAT_ID, EDGE, EDGE);
+  png->write(head, len);
+  png->write("\x89PNG\r\n\x1a\n", 8);
+  const uint8_t size[] = {'I','H','D','R', 0, 0, W >> 8, W & 255, 0, 0, H >> 8, H & 255, 4, 3, 0, 0, 0};    // half a byte per point, own colours
+  png->chunk(size, sizeof(size));
+  uint8_t table[4 + 16 * 3] = {'P','L','T','E'};                 // the same 16 values as on the page
+  for (int v = 0; v < 16; v++) {
+    int pen = v && v < 13 ? (v - 1) / 3 + 1 : 0, strong = pen ? (v - 1) % 3 + 1 : 0;
+    for (int c = 0; c < 3; c++) table[4 + v * 3 + c] = PEN[0][c] + (PEN[pen][c] - PEN[0][c]) * strong / 3;
+  }
+  png->chunk(table, sizeof(table));
+  png->out(0x78); png->out(1);                                   // "deflate" starts
+  png->put(3, 3);
+  pageW = W; pageH = PIECE; pageZoom = BIG; pageX = 0;
+  for (int top = 0; top < H && png->ok; top += PIECE) {
+    pageY = (float)top / BIG;
+    clipAll();
+    drawDots();
+    for (int y = 0; y < PIECE; y++) {
+      const uint8_t* row = pageRow(y);
+      png->add(0);
+      for (int k = 0; k < W / 2; k++) png->add(row[k]);
+    }
+  }
+  pageW = SHEET_W; pageH = SHEET_H;
+  setZoom(1, 0, 0);
+  png->repeat();
+  png->symbol(256);                                              // the end
+  png->put(0, 7);
+  uint32_t sum = png->sumB << 16 | png->sumA;
+  for (int k = 24; k >= 0; k -= 8) png->out(sum >> k);
+  if (png->n > 4) png->chunk(png->piece, png->n);
+  png->chunk((const uint8_t*)"IEND", 4);
+  len = snprintf(head, sizeof(head), "\r\n--%s--\r\n", EDGE);
+  png->write(head, len);
+  bool ok = png->ok;
+  Serial.printf("drawing: %d points, %u bytes, %u ms, %s\n", dotCount, (unsigned)f.size(), (unsigned)(millis() - t0), ok ? "saved" : "NO SPACE");
+  delete png;
+  f.close();
+  if (!ok) LittleFS.remove(path);
+  return ok;
+}
+
+void sketchTap(int x) {                                          // the buttons below the sheet
+  bool picking = zoomPick;
+  zoomPick = false;
+  if (x < 37) { closeSketch(); return; }                         // the x
+  if (x < 144) sketchPen = constrain((x - 39) / 26 + 1, 1, 4);
+  else if (x < 182) {                                            // the eraser. Again: everything
+    if (sketchPen) { lastPen = sketchPen; sketchPen = 0; }
+    else {
+      sketchPen = lastPen;
+      if (!sketchEmpty) { remember(6, false, 0, 0); showSheet(); }                   // the arrow can bring it back
+    }
+  }
+  else if (x < 218) { stepBack(); picking = false; }
+  else if (x < 255) {                                            // the magnifier
+    if (pageZoom > 1) { setZoom(1, 0, 0); showSheet(); }
+    else if (!picking) { zoomPick = true; sketchText("Торкнись місця, яке збільшити", 0); }
+  }
+  else if (!sketchEmpty) {                                       // send
+    int k = 0;
+    while (k < 3 && drawings & 1 << k) k++;                      // a free place for it
+    sendLook = 1;
+    drawSketchTools();
+    char path[8];
+    snprintf(path, sizeof(path), "/d%d", k);
+    if (k < 3 && saveSketch(path)) {
+      portENTER_CRITICAL(&photoLock);
+      drawings = drawings | 1 << k;                              // the Telegram task sends it
+      portEXIT_CRITICAL(&photoLock);
+      showNote(WiFi.status() == WL_CONNECTED ? "Малюнок летить до Ігоря ❤" : "Надішлю, коли буде Wi-Fi ❤");
+      closeSketch();
+      return;
+    }
+    sendLook = 2;
+    showSheet();
+  }
+  if (picking && !zoomPick) showSheet();                         // the question at the top goes away
+  drawSketchTools();
+}
+
+// how much does the line turn at its end? In radians for every pixel on the screen
+float lineBend() {
+  int n = dotCount - 1, i[3] = {n, n, n};
+  for (int k = 1; k < 3; k++) {                                  // go back 12 pixels, and 12 pixels more
+    while (i[k] > 0 && !dotKind(i[k]) && hypotf(dotX(i[k]) - dotX(i[k - 1]), dotY(i[k]) - dotY(i[k - 1])) * pageZoom < 12) i[k]--;
+    if (k == 1) i[2] = i[1];
+  }
+  float ax = dotX(i[0]) - dotX(i[1]), ay = dotY(i[0]) - dotY(i[1]), bx = dotX(i[1]) - dotX(i[2]), by = dotY(i[1]) - dotY(i[2]);
+  if (hypotf(ax, ay) * pageZoom < 8 || hypotf(bx, by) * pageZoom < 8) return 0;                              // the line is too short
+  return atan2f(bx * ay - by * ax, bx * ax + by * ay) / 13;
+}
+
+// The pen hangs on a string behind the finger: it moves only when the string is tight. So small shaking does not reach it.
+const float STRING = 4;                                          // pixels
+void pullString(float& x, float& y, float toX, float toY) {
+  float dx = toX - x, dy = toY - y, d = sqrtf(dx * dx + dy * dy);
+  if (d <= STRING) return;
+  x += dx * (d - STRING) / d;
+  y += dy * (d - STRING) / d;
+}
+
+// runs all the time while she draws
+void sketchLoop() {
+  static bool line = false, button = false, contact = false;     // she draws; she presses a button; the finger touches the glass
+  static uint32_t contactAt = 0, lastAt = 0, usedAt = 0, stepAt = 0;
+  static float waitX[14], waitY[14];                             // the last 14 readings wait here: when the finger goes up,
+  static int waiting = 0;                                        // the very last ones are wrong, so they are never used
+  static float fx, fy, vx, vy;                                   // the finger: place and speed
+  static float ax, ay, bx, by, lastX, lastY;                     // a knot in the middle of the string, the pen, the last point
+  static bool toolsOld = false;                                  // the buttons must be drawn again after this line
+  static int buttonX = 0, breaks = 0, longest = 0;
+  static float softMin = 0, softMax = 0;
+  const int WAIT = 14;
+  float x, y;
+  bool touch = readFinger(x, y);
+  uint32_t ms = millis();
+  if (sketchLift) {                                              // still the swipe that opened this page
+    if (touch) lastAt = ms;
+    line = button = contact = false;
+    usedAt = ms;
+    if (!touch && ms - lastAt > 60) sketchLift = false;
+    delay(2);
+    return;
+  }
+
+  // the middle one of 5 readings: a single crazy one disappears completely
+  auto middle = [](const float* v) {
+    float a[5];
+    memcpy(a, v, sizeof(a));
+    std::sort(a, a + 5);
+    return a[2];
+  };
+  auto sheetX = [](float x) { return (x + 0.5f) / pageZoom + pageX - 0.5f; };         // from the screen to the sheet
+  auto sheetY = [](float y) { return (y + 0.5f) / pageZoom + pageY - 0.5f; };
+  auto startLine = [&](float x, float y) {
+    if (y >= SHEET_H) { button = true; buttonX = x; return; }
+    if (zoomPick) {                                              // the magnifier: this place
+      setZoom(ZOOM, x, y);
+      showSheet();
+      drawSketchTools();
+      sketchLift = true;                                         // wait until the finger goes up
+      return;
+    }
+    line = true;
+    fx = ax = bx = lastX = x;
+    fy = ay = by = lastY = y;
+    vx = vy = 0;
+    breaks = longest = softMax = 0;
+    softMin = 999;
+    bool first = sketchEmpty && sketchPen;                       // the first line: the text goes away, the buttons light up
+    if (first) { sketchEmpty = false; toolsOld = true; if (pageZoom <= 1) sketchText("", 81); }
+    remember(sketchPen ? sketchPen : 5, pageZoom > 1, sheetX(x), sheetY(y));
+    penDown(sketchPen, pageZoom > 1, sheetX(x), sheetY(y));
+  };
+  auto point = [&](float x, float y) {
+    if (dotsFull) return;                                        // no place for more points
+    remember(0, pageZoom > 1, sheetX(x), sheetY(y));
+    penMove(sheetX(x), sheetY(y));
+    lastX = x; lastY = y;
+  };
+  auto endLine = [&]() {                                         // the pen catches up with the finger
+    if (fabsf(fx - lastX) + fabsf(fy - lastY) > 1.5f) point(fx, fy);
+    penUp();
+    line = false;
+    Serial.printf("softness %.1f..%.1f, %d breaks, longest %d ms. ", softMin, softMax, breaks, longest);
+    finishLine();
+    if (toolsOld || sendLook || undoLook != canGoBack()) { toolsOld = false; sendLook = 0; drawSketchTools(); }
+  };
+  auto useFinger = [&](float x, float y) {
+    uint32_t us = micros();
+    float ms = (us - stepAt) / 1000.0f;                          // since the last time
+    stepAt = us;
+    if (button) return;
+    if (!line) { startLine(x, y); return; }
+    if (ms > 40) {                                               // the finger was away for a moment. Is it still the same line?
+      breaks++;
+      longest = max(longest, (int)ms);
+      float dx = x - fx, dy = y - fy, way = sqrtf(vx * vx + vy * vy) * ms;          // it either waited where it was,
+      float ex = dx - vx * ms, ey = dy - vy * ms;                                   // or it went straight on, as fast as before
+      float dir = atan2f(vy, vx), half = constrain(lineBend() * way / 2, -1.6f, 1.6f);                       // or round the bend
+      float c = fabsf(half) > 0.01f ? way * sinf(half) / half : way;
+      float gx = dx - c * cosf(dir + half), gy = dy - c * sinf(dir + half);
+      if (min(min(hypotf(dx, dy), hypotf(ex, ey)), hypotf(gx, gy)) > 14 + 0.3f * way) { endLine(); startLine(x, y); return; }
+      fx = x; fy = y;
+    } else {
+      float k = 1 - expf(-ms / 14), oldX = fx, oldY = fy;        // a little smoothing in time
+      fx += (x - fx) * k;
+      fy += (y - fy) * k;
+      if (ms > 0.3f) { float s = 1 - expf(-ms / 35); vx += ((fx - oldX) / ms - vx) * s; vy += ((fy - oldY) / ms - vy) * s; }
+    }
+    pullString(ax, ay, fx, fy);                                  // finger -> knot -> pen
+    pullString(bx, by, ax, ay);
+    if ((bx - lastX) * (bx - lastX) + (by - lastY) * (by - lastY) >= 4) point(bx, by);
+    if (dotsFull) { endLine(); sketchLift = true; }              // no place left: never draw without an end
+  };
+
+  if (touch) {
+    lastAt = usedAt = ms;
+    if (!contact) { contact = true; contactAt = ms; waiting = 0; }
+    if (line) { softMin = min(softMin, fingerSoft); softMax = max(softMax, fingerSoft); }
+    if (ms - contactAt >= (line ? 6 : 14)) {                     // the very first readings are not exact: the finger is still landing
+      waitX[waiting] = x; waitY[waiting++] = y;
+      if (waiting == WAIT) {
+        useFinger(middle(waitX), middle(waitY));
+        for (int k = 1; k < WAIT; k++) { waitX[k - 1] = waitX[k]; waitY[k - 1] = waitY[k]; }
+        waiting = WAIT - 1;
+        if (sketchLift) waiting = 0;
+      }
+    }
+  } else {
+    if (contact && !line && !button && waiting) startLine(waitX[waiting / 2], waitY[waiting / 2]);     // a very short tap
+    contact = false;
+    if (button && ms - lastAt > 50) { button = false; sketchTap(buttonX); }
+    else if (line && ms - lastAt > 220) endLine();               // really up, not just a moment of light touch
+  }
+  if (sketchOn && ms - usedAt > 600000) closeSketch();           // forgotten for 10 minutes
+  delay(1);
+}
+
 // ---------- settings: what the finger does ----------
 float setFrom = 0;
 uint32_t setAt = 0;
@@ -2604,6 +3669,8 @@ void connectWifi() {
 void setup() {
   Serial.begin(115200);
   tft.init();
+  calmTouch();
+  memcpy(touchMap, TOUCH_MAP, sizeof(touchMap));
   tft.setRotation(1);
   tft.setBrightness(200);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
@@ -2627,6 +3694,11 @@ void setup() {
 
   storageOK = LittleFS.begin(true);            // photo storage (prepared by itself the first time)
   loadQueue();                                 // messages that were waiting before the power went out
+  for (int k = 0; k < 3; k++) {                // drawings that were not sent yet
+    char path[8];
+    snprintf(path, sizeof(path), "/d%d", k);
+    if (LittleFS.exists(path)) drawings = drawings | 1 << k;
+  }
   loadPhotoList();
   loadDays();
   loadReasonList();
@@ -2634,6 +3706,8 @@ void setup() {
   meetMonth = prefs.getInt("meetm", 0);
   meetDay = prefs.getInt("meetd", 0);
   lightUser = prefs.getInt("light", 0);
+  if (prefs.getBytesLength("touch") == sizeof(touchMap)) prefs.getBytes("touch", touchMap, sizeof(touchMap));       // found by /touch
+  sayNow = prefs.getInt("say", 0);             // quick answers that were not sent yet
   introNow = prefs.getBool("intro", false);    // Ihor sent /gift: play the opening after this start
 
   // then the heart and the sprites, from the memory that is left
@@ -2654,6 +3728,8 @@ void setup() {
 }
 
 void loop() {
+  static uint32_t calmAt = 0;
+  if (millis() - calmAt > 300 && lgfx::gpio_in(36)) { calmTouch(); calmAt = millis(); }      // nobody touches the glass
   struct tm now;
   if (!getLocalTime(&now, 0)) return;       // no time yet: try again
   static long shownShift = 0;
@@ -2672,10 +3748,19 @@ void loop() {
   static uint32_t photoAt = 0, photoSince = 0, alertAt = 0;
 
   // ----- the opening -----
-  if (introNow && !isOpen && viewId < 0 && !reasonOn && !setOpen && setE <= 0) {
+  if (introNow && !isOpen && viewId < 0 && !reasonOn && !sketchOn && !setOpen && setE <= 0) {
     playIntro(now);
     introNow = false;
     prefs.putBool("intro", false);          // only once
+    lastMinute = -1;
+    return;
+  }
+
+  // ----- /touch: the crosses -----
+  if (touchAsk && !isOpen && viewId < 0 && !reasonOn && !sketchOn && !setOpen && setE <= 0) {
+    calibrateTouch();
+    touchAsk = false;
+    tft.fillScreen(TFT_BLACK);
     lastMinute = -1;
     return;
   }
@@ -2715,7 +3800,7 @@ void loop() {
   }
 
   // ----- the timer ends: wherever she is, show it -----
-  if (timerRun && timerNow() == 0) {
+  if (timerRun && timerNow() == 0 && !sketchOn) {              // (while she draws it waits)
     timerRun = false;
     timerLeft = 0;
     if (reasonOn) closeReason();
@@ -2743,7 +3828,21 @@ void loop() {
     }
     return;
   }
+  if (sketchOn) {                                               // she is drawing
+    sketchLoop();
+    if (!sketchOn) {                                            // closed or sent: back to the clock
+      updateMinis();
+      if (noteAt) startRain(5);
+      fadeLight(dayLight, 0);
+      drawHeart(0, 1.0f);
+      drawScreen();
+      fadeLight(0, dayLight);
+      redraw = true;
+    }
+    return;
+  }
   if (updateMinis()) redraw = true;
+  if (noteAt && millis() - noteAt > 8000) { noteAt = 0; redraw = true; }
 
   // ----- finger: a short tap, a long hold, or a swipe -----
   static uint32_t lastTap = 0, lastTouch = 0, downAt = 0;
@@ -2783,6 +3882,13 @@ void loop() {
     if (settings && setPage == P_LIGHT && lightUser) prefs.putInt("light", lightUser);   // remember her choice
   }
   if (pull == 1 && !settings) { showSettings(true); settings = true; }
+  else if (pull == -1 && !settings && openE <= 0) {             // finger moved up: tell Ihor something
+    showSettings(true);
+    setPage = P_SAY;
+    sayLit = -1;
+    settings = true;
+    pull = 0;
+  }
   if (hold && (isOpen || photoCount == 0)) { hold = false; tap = true; }   // nothing to hold for here
 
   // ----- photos -----
@@ -2889,6 +3995,22 @@ void loop() {
         showSettings(false);
         setPage = P_TIMER;                                      // keep this page while it slides away
       }
+    } else if (tap && setOpen && setE >= 1 && setPage == P_SAY) {
+      if (fingerY >= 186) {                                     // she wants to draw
+        setOpen = false;
+        setE = 0;
+        setPage = P_TILES;
+        redraw = true;
+        openSketch();
+        return;
+      }
+      if (fingerY < 38) { if (fingerX > 250) showSettings(false); }       // the x
+      else if (sayLit < 0) {
+        sayLit = min(2, (int)(fingerY - 38) / 49) * 2 + (fingerX >= 160);
+        sayAt = ms;
+        sayAdd(sayLit);
+      }
+      redraw = true;
     } else if (tap && setOpen && setE >= 1) {
       if (settingsTap(minuteOfDay)) {                           // the Photos tile
         openPhotos(photoIds[0]);
@@ -2896,11 +4018,8 @@ void loop() {
         return;
       }
       redraw = true;
-    } else if (pull == -1 && setOpen) {
-      int page = setPage;
-      showSettings(false);
-      setPage = page;
-    }
+    } else if (pull == (setPage == P_SAY ? 1 : -1) && setOpen) showSettings(false);
+    if (setPage == P_SAY && setOpen && sayLit >= 0 && ms - sayAt > 600) showSettings(false);    // the button was lit long enough
     // holding + or - on the timer page: faster and faster
     if (down && !swiped && setPage == P_TIMER && setE >= 1 && !alertOn && fingerY > 60 && fingerY < 150 && (fingerX < 68 || fingerX > 252)
         && ms - downAt > 500 && ms - stepAt > 130) {
@@ -2917,7 +4036,11 @@ void loop() {
       float t = clamp01((ms - setAt) / 380.0f);
       setE = t >= 1 ? target : lerpf(setFrom, target, 1 - (1 - t) * (1 - t) * (1 - t));
       redraw = true;
-      if (setE <= 0) setPage = P_TILES;
+      if (setE <= 0 && !setOpen) {                              // closed
+        if (sayLit >= 0) { startRain(5); showNote(WiFi.status() == WL_CONNECTED ? "Надіслано Ігорю ❤" : "Надішлю, коли буде Wi-Fi ❤"); }
+        sayLit = -1;
+        setPage = P_TILES;
+      }
     }
     uint32_t now10 = ms / (setPage == P_WATCH && watchRun ? 100 : 500);      // moving numbers: draw them again
     if (now10 != tick) { tick = now10; if (watchRun || timerRun || setPage == P_WIFI) redraw = true; }
