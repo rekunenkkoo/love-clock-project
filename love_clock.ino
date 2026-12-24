@@ -245,7 +245,7 @@ volatile bool introNow = false;   // Telegram task -> loop: play the opening now
 // ---------- photos ----------
 // Every photo has its own number that never changes: photo 7 is the file /p7.jpg, and /i7.txt keeps its
 // Telegram id, so that the bot can send it back to Ihor. photoIds holds the numbers, from the oldest to the newest.
-const int MAXP = 25;
+const int MAXP = 60;                          // the storage is usually full earlier: about 25-30 real photos
 int32_t photoIds[MAXP];
 volatile int photoCount = 0;
 int photoNextId = 0;
@@ -268,8 +268,8 @@ void loadPhotoList() {
     photoCount = prefs.getInt("pcount", 0);
   } else {                                    // photos from the previous version of this program
     int n = prefs.getInt("pn", 0), next = prefs.getInt("pnext", 0);
-    for (int k = 0; k < n; k++) photoIds[k] = (next - n + k + 2 * MAXP) % MAXP;
-    photoNextId = MAXP;
+    for (int k = 0; k < n; k++) photoIds[k] = (next - n + k + 50) % 25;
+    photoNextId = 25;
     photoCount = n;
     savePhotoList();
   }
@@ -408,10 +408,19 @@ bool tgDownload(const String& fileId, const char* path) {
 
 // a photo from Ihor. group = album number: an album makes only one message on her screen
 void takePhoto(const String& fileId, const String& caption, const String& group) {
-  static String lastGroup;
+  static String lastGroup;                     // the last album, and did it have a text?
+  static bool groupText = false;
   if (!storageOK) { tgSend("⚠️ Пам'ять для фото не працює"); return; }
-  while (photoCount > 0 && (photoCount >= MAXP || LittleFS.totalBytes() - LittleFS.usedBytes() < 90000))
-    removePhoto(photoIds[0]);                 // full: the oldest photo goes
+  if (photoCount >= MAXP || LittleFS.totalBytes() - LittleFS.usedBytes() < 80000) {      // full: never throw photos away silently
+    static uint32_t toldAt = 0;
+    if (toldAt == 0 || millis() - toldAt > 20000) {              // for an album: tell it only once
+      char full[420];
+      snprintf(full, sizeof(full), "📦 Пам'ять для фото заповнена (%d фото), це фото не збережено.\n\nВидалити 5 найстаріших: /remove_oldest\nВибрати самому: /photos", (int)photoCount);
+      tgSend(full);
+    }
+    toldAt = millis();
+    return;
+  }
   int w, h;
   if (!tgDownload(fileId, "/new.jpg") || !jpegSize("/new.jpg", w, h)) {
     tgSend("⚠️ Не вийшло зберегти це фото. Спробуй ще раз");
@@ -431,11 +440,16 @@ void takePhoto(const String& fileId, const String& caption, const String& group)
   portEXIT_CRITICAL(&photoLock);
   photoNextId = id + 1;
   savePhotoList();
-  if (group.length() == 0 || group != lastGroup)
-    deliver(String(PHOTO_MARK) + String(id) + String(PHOTO_END) + (caption.length() ? caption : String("Я надіслав тобі фото ❤")));
+  // A photo with a text is a message of its own. Photos without a text get ",1" after the number:
+  // loop() counts them together, "Я надіслав тобі 12 фото"
+  bool sameAlbum = group.length() && group == lastGroup;
+  if (!sameAlbum) groupText = caption.length() > 0;
+  if (caption.length()) deliver(String(PHOTO_MARK) + String(id) + String(PHOTO_END) + caption);
+  else if (!(sameAlbum && groupText)) deliver(String(PHOTO_MARK) + String(id) + ",1" + String(PHOTO_END) + "Я надіслав тобі фото ❤");
   lastGroup = group;
-  char reply[80];
-  snprintf(reply, sizeof(reply), "📷 Фото на годиннику (%d з %d)", (int)photoCount, MAXP);
+  char reply[120];
+  snprintf(reply, sizeof(reply), "📷 Збережено. Фото на годиннику: %d, вільно %d%%", (int)photoCount,
+           (int)((LittleFS.totalBytes() - LittleFS.usedBytes()) * 100 / LittleFS.totalBytes()));
   tgSend(reply);
 }
 
@@ -462,6 +476,7 @@ void listPhotos() {
       sent = tgRequest("sendPhoto", body, answer) == 200;
     }
     if (!sent) tgSend(caption);
+    vTaskDelay(pdMS_TO_TICKS(400));              // not too fast, or Telegram refuses
   }
   tgSend("Видалити всі: /remove_all");
 }
@@ -783,6 +798,12 @@ void command(const String& c) {
     else { dropReason(last); tgSend("🗑 Видалено"); }
   } else if (c == "/photos" || c == "/remove") {
     listPhotos();
+  } else if (c == "/remove_oldest") {
+    int n = 0;
+    while (photoCount > 0 && n < 5) { removePhoto(photoIds[0]); n++; }
+    char done[80];
+    snprintf(done, sizeof(done), "🗑 Видалено: %d. Залишилось фото: %d", n, (int)photoCount);
+    tgSend(done);
   } else if (c == "/remove_all") {
     while (photoCount > 0) removePhoto(photoIds[0]);
     tgSend("🗑 Усі фото видалено");
@@ -791,7 +812,7 @@ void command(const String& c) {
   } else {
     static char reply[900];
     snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/reason – маленьке нагадування\n/reasons – які ще чекають\n/add_special_day – додати особливий день\n/write_text_to_day – змінити текст дня\n/special_days – усі особливі дні\n/gift – підготувати як подарунок\n"
-             "/intro – показати заставку зараз\n/day 13.01 – показати інший день на 5 хвилин\n/photos – усі фото, і як їх видалити\n\nФото: %d з %d", (int)photoCount, MAXP);
+             "/intro – показати заставку зараз\n/day 13.01 – показати інший день на 5 хвилин\n/photos – усі фото, і як їх видалити\n\nФото: %d", (int)photoCount);
     tgSend(reply);
   }
 }
@@ -916,8 +937,10 @@ void telegramTask(void*) {
 }
 
 // ---------- messages waiting to be read ----------
-const int MAXQ = 8;               // at most 8 unread messages; after that the oldest one goes
-char queue[MAXQ][400];
+// Each message is a file, /m0.txt, /m1.txt..., so many of them fit and they survive power cuts.
+const int MAXQ = 40;              // at most 40 unread messages; after that the oldest one goes
+int32_t msgIds[MAXQ];             // their numbers, from the oldest to the newest
+int msgNext = 0;                  // the number for the next new one
 int qCount = 0, qPos = 0;         // how many there are, and which one she is reading
 String pageLine[4];               // the text on the card right now
 int pageLines = 0, pageStart = 0, pageNext = 0;
@@ -927,31 +950,73 @@ int pageLen = 0;                  // length of the whole message
 int pagePhoto = -1;               // the photo that came with this message (-1 = none)
 bool loveSent = false;            // she pressed the heart button on this card
 
-void saveQueue() {                // survives power cuts
-  char key[4];
-  for (int k = 0; k < qCount; k++) { snprintf(key, sizeof(key), "q%d", k); prefs.putString(key, queue[k]); }
-  prefs.putInt("qn", qCount);
+void saveQueue() {                // remember the list
+  prefs.putBytes("mids", msgIds, sizeof(msgIds));
+  prefs.putInt("mcount", qCount);
+  prefs.putInt("mnext", msgNext);
 }
 
-void loadQueue() {
-  char key[4];
-  int n = prefs.getInt("qn", 0);
-  for (int k = 0; k < n && k < MAXQ; k++) {
-    snprintf(key, sizeof(key), "q%d", k);
-    strncpy(queue[k], prefs.getString(key, "").c_str(), sizeof(queue[k]) - 1);
-    qCount++;
-  }
+String loadMsg(int k) {
+  char path[16];
+  snprintf(path, sizeof(path), "/m%d.txt", (int)msgIds[k]);
+  if (!LittleFS.exists(path)) return String();
+  File f = LittleFS.open(path, "r");
+  String text = f.readString();
+  f.close();
+  return text;
+}
+
+void storeMsg(int k, const String& text) {
+  char path[16];
+  snprintf(path, sizeof(path), "/m%d.txt", (int)msgIds[k]);
+  File f = LittleFS.open(path, "w");
+  if (f) { f.print(text); f.close(); }
 }
 
 void dropFirst(int n) {           // forget the n oldest messages
-  for (int k = n; k < qCount; k++) memcpy(queue[k - n], queue[k], sizeof(queue[0]));
+  for (int k = 0; k < n && k < qCount; k++) {
+    char path[16];
+    snprintf(path, sizeof(path), "/m%d.txt", (int)msgIds[k]);
+    if (LittleFS.exists(path)) LittleFS.remove(path);
+  }
+  for (int k = n; k < qCount; k++) msgIds[k - n] = msgIds[k];
   qCount -= n;
+}
+
+void addMsg(const String& text) {
+  msgIds[qCount] = msgNext++;
+  storeMsg(qCount, text);
+  qCount++;
+}
+
+void loadQueue() {
+  if (prefs.isKey("mcount")) {
+    prefs.getBytes("mids", msgIds, sizeof(msgIds));
+    qCount = prefs.getInt("mcount", 0);
+    msgNext = prefs.getInt("mnext", 0);
+    return;
+  }
+  char key[4];                    // messages from the previous version of this program
+  int n = prefs.getInt("qn", 0);
+  for (int k = 0; k < 8; k++) {
+    snprintf(key, sizeof(key), "q%d", k);
+    if (k < n) addMsg(prefs.getString(key, ""));
+    if (prefs.isKey(key)) prefs.remove(key);
+  }
+  saveQueue();
+}
+
+// how many photos does this message bring? 0 = it has its own text or no photo
+int photosIn(const String& text) {
+  if (text[0] != PHOTO_MARK) return 0;
+  int comma = text.indexOf(','), end = text.indexOf(PHOTO_END);
+  return comma > 0 && comma < end ? text.substring(comma + 1, end).toInt() : 0;
 }
 
 // fill the card: up to 4 lines, word by word, starting at pageStart
 void loadPage() {
   const int W = 268;
-  String text = queue[qPos];
+  String text = loadMsg(qPos);
   pagePhoto = -1;
   if (text[0] == PHOTO_MARK) {              // mark, number, end, text
     int end = text.indexOf(PHOTO_END);
@@ -1638,7 +1703,16 @@ void makeThumb(int id, uint16_t* buf) {
 
 // the dots at the top (the long one = this photo) and the x. pos can be between two photos while they slide
 void drawPhotoUI(LGFX_Sprite& g, int top, float pos, int n) {
-  if (n > 1) {
+  if (n > 25) {                                                  // too many for dots: "12 / 40"
+    char t[16];
+    snprintf(t, sizeof(t), "%d / %d", (int)(pos + 0.5f) + 1, n);
+    g.fillSmoothRoundRect(115, 4 - top, 90, 24, 12, tft.color565(25, 20, 25));
+    g.setFont(&smallFont);
+    g.setTextSize(1);
+    g.setTextDatum(middle_center);
+    g.setTextColor(TFT_WHITE);
+    g.drawString(t, 160, 17 - top);
+  } else if (n > 1) {
     float gap = min(13.0f, 200.0f / n), longer = 16;
     float width = (n - 1) * gap + longer, x = 160 - width / 2;
     g.fillSmoothRoundRect(x - 10, 6 - top, width + 22, 17, 8, tft.color565(25, 20, 25));
@@ -2052,7 +2126,6 @@ void setup() {
 
   prefs.begin("clock", false);                 // open storage "clock"
   tzChoice = prefs.getString("tzmode", "auto"); // default: find it by the internet address
-  loadQueue();                                 // messages that were waiting before the power went out
 
   wm.addParameter(&tzParam);
   wm.setAPCallback(onPortalStart);
@@ -2064,6 +2137,7 @@ void setup() {
   configTzTime(tz.c_str(), "pool.ntp.org", "time.google.com");
 
   storageOK = LittleFS.begin(true);            // photo storage (prepared by itself the first time)
+  loadQueue();                                 // messages that were waiting before the power went out
   loadPhotoList();
   loadDays();
   loadReasonList();
@@ -2113,8 +2187,17 @@ void loop() {
 
   // ----- a message arrived -----
   if (newMsg) {
-    if (qCount == MAXQ) { dropFirst(1); if (qPos > 0) qPos--; }
-    memcpy(queue[qCount++], msgBuf, sizeof(msgBuf));
+    String text = msgBuf;
+    int more = photosIn(text), last = qCount - 1;
+    int before = more && last >= 0 && !(isOpen && qPos == last) ? photosIn(loadMsg(last)) : 0;
+    if (before) {                           // several photos in a row are one message
+      String old = loadMsg(last);
+      int n = before + more;
+      storeMsg(last, old.substring(0, old.indexOf(',') + 1) + String(n) + String(PHOTO_END) + "Я надіслав тобі " + String(n) + " фото ❤");
+    } else {
+      if (qCount == MAXQ) { dropFirst(1); if (qPos > 0) qPos--; }
+      addMsg(text);
+    }
     newMsg = false;
     saveQueue();
     if (isOpen) loadPage();                 // "Close" may become "Next"
@@ -2243,8 +2326,8 @@ void loop() {
       else if (pageNext < pageLen) { pageStart = pageNext; loadPage(); redraw = true; }   // the rest of a long message
       else if (pagePhoto >= 0) {                                // "See photo"
         int id = pagePhoto;
-        char* text = strchr(queue[qPos], PHOTO_END);            // seen: from now on it is a normal message
-        if (text) memmove(queue[qPos], text + 1, strlen(text + 1) + 1);
+        String text = loadMsg(qPos);                            // seen: from now on it is a normal message
+        storeMsg(qPos, text.substring(text.indexOf(PHOTO_END) + 1));
         saveQueue();
         loadPage();
         redraw = true;
