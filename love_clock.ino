@@ -33,6 +33,7 @@ const Special SPECIAL[] = {
   { 1,  1, "З Новим роком, Аліско ❤"},
   {13,  1, "З Днем народження, Аліско ❤"},
   {14,  2, "З Днем закоханих, Аліско ❤"},
+  { 8,  3, "З 8 Березня, Аліско ❤"},
 };
 // =============================================
 
@@ -540,6 +541,31 @@ void listReasons() {
   tgSend(all.c_str());
 }
 
+// /day 26.12: show another date for 5 minutes, to see how it will look
+volatile long testShift = 0;          // how many seconds the shown date is ahead of the real one
+volatile uint32_t testAt = 0;
+
+void showDay(const String& text) {
+  int day = 0, month = 0;
+  if (sscanf(text.c_str(), "%d.%d", &day, &month) != 2 || day < 1 || day > 31 || month < 1 || month > 12) {
+    testShift = 0;
+    tgSend("Показую справжню дату. Щоб побачити іншу, напиши, наприклад: /day 13.01");
+    return;
+  }
+  time_t real = time(nullptr);
+  struct tm t;
+  localtime_r(&real, &t);
+  if (month < t.tm_mon + 1 || (month == t.tm_mon + 1 && day < t.tm_mday)) t.tm_year++;   // already over: the next year
+  t.tm_mday = day;
+  t.tm_mon = month - 1;
+  t.tm_isdst = -1;
+  testShift = mktime(&t) - real;
+  testAt = millis();
+  char reply[120];
+  snprintf(reply, sizeof(reply), "🔎 5 хвилин показую %02d.%02d.%d. Потім дата повернеться сама", t.tm_mday, t.tm_mon + 1, t.tm_year + 1900);
+  tgSend(reply);
+}
+
 // commands for Ihor only
 void command(const String& c) {
   askedReason = false;                        // another command: forget the unfinished /reason
@@ -554,6 +580,8 @@ void command(const String& c) {
     tgSend("✍️ Напиши нагадування наступним повідомленням (до 180 символів)");
   } else if (c.startsWith("/reason ") || c.startsWith("/reason\n")) {
     addReason(c.substring(8));
+  } else if (c.startsWith("/day")) {
+    showDay(c.substring(4));
   } else if (c == "/reasons") {
     listReasons();
   } else if (c == "/reason_undo") {
@@ -569,9 +597,9 @@ void command(const String& c) {
   } else if (c.startsWith("/remove_")) {
     tgSend(removePhoto(c.substring(8).toInt()) ? "🗑 Видалено" : "Такого фото вже немає");
   } else {
-    char reply[480];
+    char reply[600];
     snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/reason – маленьке нагадування\n/reasons – які ще чекають\n/gift – підготувати як подарунок\n"
-             "/intro – показати заставку зараз\n/photos – усі фото, і як їх видалити\n\nФото: %d з %d", (int)photoCount, MAXP);
+             "/intro – показати заставку зараз\n/day 13.01 – показати інший день на 5 хвилин\n/photos – усі фото, і як їх видалити\n\nФото: %d з %d", (int)photoCount, MAXP);
     tgSend(reply);
   }
 }
@@ -1237,7 +1265,7 @@ void updateTexts(struct tm& now) {
   static const char* const WEEK[] = {"Нд", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"};
   snprintf(dateStr, sizeof(dateStr), "%s, %02d.%02d.%d", WEEK[now.tm_wday], now.tm_mday, now.tm_mon + 1, now.tm_year + 1900);
 
-  time_t nowSec = time(nullptr);
+  time_t nowSec = time(nullptr) + testShift;
   struct tm start = { };
   start.tm_year = 126;
   start.tm_mon = 7;
@@ -1818,6 +1846,11 @@ void setup() {
 void loop() {
   struct tm now;
   if (!getLocalTime(&now, 0)) return;       // no time yet: try again
+  static long shownShift = 0;
+  static bool newDay = false;
+  if (testShift && millis() - testAt > 300000) testShift = 0;               // /day is over
+  if (testShift != shownShift) { shownShift = testShift; lastMinute = -1; newDay = true; }
+  if (testShift) { time_t t = time(nullptr) + testShift; localtime_r(&t, &now); }
 
   static bool isOpen = false;               // is the message card open (or opening)?
   static bool redraw = true;
@@ -2014,7 +2047,8 @@ void loop() {
     updatePalette(minuteOfDay);
     updateTexts(now);
     setLight(lightUser ? lightUser : autoLight(minuteOfDay));
-    if (specialToday && !isOpen && !settings && minuteOfDay % 5 == 0) startRain(10);      // special day: hearts every 5 minutes
+    if (specialToday && !isOpen && !settings && (minuteOfDay % 5 == 0 || newDay)) startRain(10);      // special day: hearts every 5 minutes
+    newDay = false;
     redraw = true;
   }
 
