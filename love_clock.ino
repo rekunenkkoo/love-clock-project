@@ -2,6 +2,7 @@
 #include <LittleFS.h>         // file storage inside the chip: her photos live here
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
+#include <lgfx/utility/lgfx_tjpgd.h>   // the part of the screen library that unpacks JPEG files
 #include <WiFiManager.h>
 #include <Preferences.h>
 #include <WiFiClientSecure.h>
@@ -1123,7 +1124,9 @@ void telegramTask(void*) {
                     (unsigned)heartUs, (unsigned)heartCount, (unsigned)uxTaskGetStackHighWaterMark(nullptr),
                     (unsigned)uxTaskGetStackHighWaterMark(clockTask));
       heartCount = 0;
-      if (freeMem < 20000) ESP.restart();  // safety net: a fresh start beats a frozen clock
+      static int low = 0;                  // safety net: a fresh start beats a frozen clock. Twice in a row,
+      low = freeMem < 20000 ? low + 1 : 0; // because painting a photo also needs memory for a moment
+      if (low > 1) ESP.restart();
     }
     vTaskDelay(pdMS_TO_TICKS(more ? 100 : 2000));   // ask Telegram every 2 seconds
   }
@@ -1903,13 +1906,263 @@ bool fitPhoto(const char* path, float& x, float& y, float& scale) {
   return true;
 }
 
+// ---------- painting a photo ----------
+// The library can draw a JPEG, but it makes a photo smaller by skipping points, and that looks broken.
+// So we only let it unpack the file and do the rest ourselves. This is also where every photo gets its "formatting":
+//   1. a quick look at a copy 8 times smaller: how dark and how bright is the photo? This copy, blurred, is the background
+//   2. every pixel on the screen is the average of all the points behind it
+//   3. a bit more contrast, colour and sharpness, because this small screen is a little pale
+//   4. the screen has only 32 shades of red and blue and 64 of green. What rounding takes away goes to the neighbours,
+//      so the average colour stays right and there are no stripes ("error diffusion")
+const float PHOTO_CONTRAST = 0.25f;     // 0 = as it is ... 1 = very strong
+const float PHOTO_COLOUR   = 1.12f;     // 1 = as it is
+const float PHOTO_SHARP    = 0.4f;      // 0 = as it is
+const float PHOTO_BACK     = 0.45f;     // how bright the background is
+
+#pragma GCC push_options
+#pragma GCC optimize ("O2")
+struct PhotoPainter {
+  File file;
+  int W, H;                             // the size of the place we paint
+  int sw, sh;                           // the photo as the decoder gives it
+  bool small;                           // ...is it already made smaller by the decoder?
+  int px, py, pw, ph;                   // where it goes
+  uint8_t* mini = nullptr;              // the copy 8 times smaller
+  int mw, mh;
+  uint8_t* work = nullptr;              // all the buffers below are parts of this one
+  uint8_t *rows, *line[3];              // points from the decoder; the last three finished lines (for the sharpness)
+  uint8_t* spare = nullptr;             // free memory from outside for "rows"...
+  size_t spareSize = 0;                 // ...and how much of it
+  uint16_t* wide;                       // one row of points, already as wide as on the screen
+  uint32_t* sum;                        // the line that is being added up
+  int16_t *err, *errNext;               // what rounding took away
+  int rowTop, rowCount, outY, ready;
+  uint32_t filled;                      // how much of the line is added up already
+  uint8_t curve[256];                   // contrast: old brightness -> new brightness
+  uint16_t* out;                        // finished pixels go here, "outRows" lines at a time
+  int outRows;
+  void (*show)(PhotoPainter&, int top, int n);
+
+  static uint32_t readFile(void* p, uint8_t* buf, uint32_t n) {
+    PhotoPainter* me = (PhotoPainter*)p;
+    if (buf) return me->file.read(buf, n);
+    me->file.seek(me->file.position() + n);
+    return n;
+  }
+  static uint32_t takeMini(void* p, void* data, JRECT* r) {
+    PhotoPainter* me = (PhotoPainter*)p;
+    const uint8_t* s = (const uint8_t*)data;
+    for (uint32_t y = r->top; y <= r->bottom; y++)
+      for (uint32_t x = r->left; x <= r->right; x++, s += 3)
+        if ((int)x < me->mw && (int)y < me->mh) memcpy(me->mini + (y * me->mw + x) * 3, s, 3);
+    return 1;
+  }
+  // the decoder gives small squares, from left to right. We collect a whole row of squares, then use its lines one by one
+  static uint32_t takeSquare(void* p, void* data, JRECT* r) {
+    PhotoPainter* me = (PhotoPainter*)p;
+    if ((int)r->top != me->rowTop) { me->useRows(); me->rowTop = r->top; }
+    me->rowCount = r->bottom - r->top + 1;
+    const uint8_t* s = (const uint8_t*)data;
+    // the decoder adds its own pattern against stripes. We have a better way, so we take it off again
+    static const int8_t PATTERN[4][4] = {{0, 4, 1, 5}, {-2, 2, -1, 3}, {1, 5, 0, 4}, {-1, 3, -2, 2}};
+    for (uint32_t y = r->top; y <= r->bottom; y++) {
+      uint8_t* to = me->rows + ((y - r->top) * me->sw + r->left) * 3;
+      for (uint32_t x = r->left; x <= r->right; x++)
+        for (int k = 0, d = me->small ? 1 : PATTERN[y & 3][x & 3]; k < 3; k++, s++) {
+          int v = *s == 0 || *s == 255 ? *s : *s - d;
+          *to++ = v < 0 ? 0 : v > 255 ? 255 : v;
+        }
+    }
+    return 1;
+  }
+
+  void useRows() {
+    for (int j = 0; j < rowCount; j++) {
+      const uint8_t* s = rows + j * sw * 3;
+      // across: every pixel = the average of the points behind it. All positions are counted in 1/pw of a point
+      uint16_t* w = wide;
+      int x = 0, left = pw;                                       // the point, and how much of it is not used yet
+      for (int i = 0; i < pw; i++) {
+        int need = sw;
+        uint32_t r = 0, g = 0, b = 0;
+        while (need > 0) {
+          int part = left < need ? left : need;
+          r += s[0] * part; g += s[1] * part; b += s[2] * part;
+          need -= part; left -= part;
+          if (!left) { left = pw; if (++x < sw) s += 3; }
+        }
+        *w++ = r * 16 / sw; *w++ = g * 16 / sw; *w++ = b * 16 / sw;
+      }
+      // down: the same with whole lines
+      uint32_t have = ph;
+      while (have && ready < ph) {
+        uint32_t part = sh - filled < have ? sh - filled : have;
+        for (int i = 0; i < pw * 3; i++) sum[i] += wide[i] * part;
+        filled += part; have -= part;
+        if (filled == (uint32_t)sh) {
+          uint8_t* l = line[ready % 3];
+          for (int i = 0; i < pw * 3; i++) { l[i] = sum[i] / (sh * 16); sum[i] = 0; }
+          filled = 0;
+          ready++;
+          if (ready > 1) paintLine(ready - 2);                    // the line before: now we know its lower neighbour too
+        }
+      }
+    }
+    rowCount = 0;
+  }
+
+  // the background at this place: the small blurred copy, stretched over everything
+  void background(int x, int y, int c[3]) {
+    float k = W * mh > H * mw ? (float)mw / W : (float)mh / H;    // covers the whole place
+    float fx = (x - W / 2) * k + mw / 2.0f - 0.5f, fy = (y - H / 2) * k + mh / 2.0f - 0.5f;
+    if (fx < 0) fx = 0;  if (fx > mw - 1.01f) fx = mw - 1.01f;
+    if (fy < 0) fy = 0;  if (fy > mh - 1.01f) fy = mh - 1.01f;
+    int ix = fx, iy = fy;
+    float tx = fx - ix, ty = fy - iy;
+    const uint8_t *a = mini + (iy * mw + ix) * 3, *b = a + mw * 3;
+    for (int i = 0; i < 3; i++)
+      c[i] = ((a[i] * (1 - tx) + a[i + 3] * tx) * (1 - ty) + (b[i] * (1 - tx) + b[i + 3] * tx) * ty) * PHOTO_BACK * 16;
+  }
+
+  // one line of the place we paint. l = the line of the photo, -1 = only background
+  void paintLine(int l) {
+    uint16_t* o = out + (outY % outRows) * W;
+    int16_t* e = err + 3;
+    int16_t* n = errNext + 3;
+    memset(errNext, 0, (W + 2) * 6);
+    const uint8_t *m = nullptr, *up = nullptr, *down = nullptr;
+    if (l >= 0) {
+      m = line[l % 3];
+      up = l ? line[(l - 1) % 3] : m;
+      down = l + 1 < ph ? line[(l + 1) % 3] : m;
+    }
+    const int sat = PHOTO_COLOUR * 256, sharp = PHOTO_SHARP * 64;
+    for (int x = 0; x < W; x++, e += 3, n += 3) {
+      int c[3], i = x - px;
+      if (l < 0 || i < 0 || i >= pw) background(x, outY, c);
+      else {
+        const uint8_t* p = m + i * 3;
+        const uint8_t *le = i ? p - 3 : p, *ri = i + 1 < pw ? p + 3 : p, *u = up + i * 3, *d = down + i * 3;
+        int bright = (77 * p[0] + 150 * p[1] + 29 * p[2]) >> 8;                       // the brightness of this pixel...
+        int around = (77 * (le[0] + ri[0] + u[0] + d[0]) + 150 * (le[1] + ri[1] + u[1] + d[1]) + 29 * (le[2] + ri[2] + u[2] + d[2])) >> 10;
+        int b = bright + ((bright - around) * sharp >> 5);                            // ...a little further away from its neighbours
+        b = curve[b < 0 ? 0 : b > 255 ? 255 : b];
+        int gain = b * sat / (bright + 8);                                            // the colour grows together with the brightness
+        if (gain > 2 * sat) gain = 2 * sat;
+        int most = 0;
+        for (int k = 0; k < 3; k++) {
+          c[k] = b * 16 + ((p[k] - bright) * gain >> 4);
+          if (c[k] > most) most = c[k];
+        }
+        if (most > 4080) for (int k = 0; k < 3; k++) c[k] = c[k] * 4080 / most;       // too bright: darker, but still the same colour
+      }
+      uint16_t v = 0;
+      for (int k = 0; k < 3; k++) {
+        int want = c[k] + e[k] / 16;
+        want = want < 0 ? 0 : want > 4080 ? 4080 : want;                              // 4080 = 255 * 16
+        int most = k == 1 ? 63 : 31;
+        int got = (want * most + 2040) / 4080;                                        // the nearest shade the screen has
+        int lost = want - got * 4080 / most;
+        e[k + 3] += lost * 7; n[k - 3] += lost * 3; n[k] += lost * 5; n[k + 3] += lost;
+        v = v << (k == 1 ? 6 : 5) | got;
+      }
+      o[x] = __builtin_bswap16(v);
+    }
+    int16_t* swap = err; err = errNext; errNext = swap;
+    outY++;
+    if (outY % outRows == 0 || outY == H) show(*this, (outY - 1) / outRows * outRows, (outY - 1) % outRows + 1);
+  }
+
+  void prepareCurve() {
+    uint16_t dim[256] = {0}, strong[256] = {0};
+    int n = mw * mh, dark = 0, light = 255;
+    for (int i = 0; i < n; i++) {
+      const uint8_t* p = mini + i * 3;
+      dim[(77 * p[0] + 150 * p[1] + 29 * p[2]) >> 8]++;                               // brightness
+      strong[max(p[0], max(p[1], p[2]))]++;                                           // the strongest of the three colours
+    }
+    for (int c = 0; dark < 255 && (c += dim[dark]) < n / 100; ) dark++;               // 1% is darker than this...
+    for (int c = 0; light > 0 && (c += strong[light]) < n / 100; ) light--;           // ...and 1% is stronger than this
+    float a = min(dark, 40) * 0.8f, b = min(255.0f, max(light, 190) * 1.06f);         // stretch it, but not too much
+    for (int i = 0; i < 256; i++) {
+      float t = clamp01((i - a) / (b - a));
+      t += (t * t * (3 - 2 * t) - t) * PHOTO_CONTRAST;                                // an S: dark darker, bright brighter
+      curve[i] = t * 255 + 0.5f;
+    }
+  }
+  void blurMini() {
+    uint8_t* old = work;                                          // free now
+    for (int pass = 0; pass < 2; pass++) {
+      memcpy(old, mini, mw * mh * 3);
+      for (int y = 0; y < mh; y++) for (int x = 0; x < mw; x++) for (int k = 0; k < 3; k++) {
+        int s = 0;
+        for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+          int yy = y + j < 0 ? 0 : y + j >= mh ? mh - 1 : y + j, xx = x + i < 0 ? 0 : x + i >= mw ? mw - 1 : x + i;
+          s += old[(yy * mw + xx) * 3 + k];
+        }
+        mini[(y * mw + x) * 3 + k] = s / 9;
+      }
+    }
+  }
+
+  // false = it's not possible (no memory, or a strange file): then the library draws it the old way
+  bool paint(const char* path, int width, int height, uint16_t* buf, int bufRows, void (*fn)(PhotoPainter&, int, int)) {
+    W = width; H = height; out = buf; outRows = bufRows; show = fn;
+    uint8_t* pool = (uint8_t*)malloc(3900);
+    bool ok = false;
+    lgfxJdec jd;
+    file = LittleFS.open(path, "r");
+    if (pool && file && lgfx_jd_prepare(&jd, readFile, pool, 3900, this) == JDR_OK) {
+      int fw = jd.width, fh = jd.height, div = 0;
+      float scale = min((float)W / fw, (float)H / fh);
+      while (div < 2 && scale * (2 << div) <= 1.0f) div++;        // much too big: the decoder can give half of the points
+      small = div > 0;
+      sw = fw >> div; sh = fh >> div; mw = fw >> 3; mh = fh >> 3;
+      pw = min(W, (int)(fw * scale + 0.5f)); ph = min(H, (int)(fh * scale + 0.5f));
+      px = (W - pw) / 2; py = (H - ph) / 2;
+      size_t forRows = sw * (16 >> div) * 3, all = pw * 3 * (3 + 2 + 4) + (W + 2) * 12 + 16;
+      if (forRows > spareSize) all += forRows;
+      size_t forMini = mw * mh * 3;
+      if (mw > 1 && mh > 1 && forMini < 6000) {
+        mini = (uint8_t*)malloc(forMini);
+        work = (uint8_t*)malloc(max(all, forMini));
+      }
+      if (mini && work && lgfx_jd_decomp(&jd, takeMini, 3) == JDR_OK) {
+        prepareCurve();
+        blurMini();
+        sum = (uint32_t*)work;  err = (int16_t*)(sum + pw * 3);  errNext = err + (W + 2) * 3;  wide = (uint16_t*)(errNext + (W + 2) * 3);
+        for (int k = 0; k < 3; k++) line[k] = (uint8_t*)(wide + pw * 3) + k * pw * 3;
+        rows = forRows > spareSize ? line[2] + pw * 3 : spare;
+        memset(work, 0, all);
+        rowTop = rowCount = outY = ready = filled = 0;
+        file.seek(0);
+        if (lgfx_jd_prepare(&jd, readFile, pool, 3900, this) == JDR_OK) {
+          while (outY < py) paintLine(-1);
+          ok = lgfx_jd_decomp(&jd, takeSquare, div) == JDR_OK;
+          useRows();
+          if (ready) paintLine(ready - 1);
+          while (outY < H) paintLine(-1);
+        }
+      }
+    }
+    if (file) file.close();
+    free(pool); free(mini); free(work);
+    mini = work = nullptr;
+    return ok;
+  }
+};
+#pragma GCC pop_options
+
 void makeThumb(int id, uint16_t* buf) {
   char path[16];
   float x, y, scale;
+  photoPath(id, path, sizeof(path));
+  PhotoPainter painter;
+  if (painter.paint(path, TW, TH, buf, TH, [](PhotoPainter&, int, int) { })) return;
+  // it did not work: the simple way
   LGFX_Sprite small(&tft);
   small.setBuffer(buf, TW, TH, 16);
   small.fillSprite(TFT_BLACK);
-  photoPath(id, path, sizeof(path));
   if (fitPhoto(path, x, y, scale)) jpgTo(small, path, x * 0.4f, y * 0.4f, scale * 0.4f);
 }
 
@@ -1941,12 +2194,36 @@ void drawPhotoUI(LGFX_Sprite& g, int top, float pos, int n) {
   g.drawWideLine(304, 16 - top, 292, 28 - top, 1.3f, TFT_WHITE);
 }
 
-// draw the sharp photo. The top 40 rows are made off-screen, so the dots and the x never blink
+// draw the sharp photo. The dots and the x are painted on every piece before it goes to the screen, so they never blink
+float uiPos;                      // for the dots: which photo...
+int uiCount;                      // ...of how many
 void drawSharp(int id, int k, int n) {
   char path[16];
   float x, y, scale;
   photoPath(id, path, sizeof(path));
-  bool ok = fitPhoto(path, x, y, scale);
+  uint32_t t0 = millis();
+  uiPos = k;
+  uiCount = n;
+  PhotoPainter painter;
+  painter.spare = (uint8_t*)(thumbOther + 320 * 16);             // 25600 bytes are free: two pieces of 8 lines, then the points
+  painter.spareSize = 320 * 16 * 3;
+  tft.startWrite();
+  bool ok = painter.paint(path, 320, 240, thumbOther, 8, [](PhotoPainter& p, int top, int rows) {
+    if (top < 40) {
+      LGFX_Sprite ui(&tft);
+      ui.setBuffer(p.out, 320, rows, 16);
+      drawPhotoUI(ui, top, uiPos, uiCount);
+    }
+    tft.waitDMA();                                               // the previous piece is sent: now send this one...
+    tft.pushImageDMA(0, top, 320, rows, (const lgfx::swap565_t*)p.out);
+    p.out = p.out == thumbOther ? thumbOther + 320 * 8 : thumbOther;     // ...and paint the next one in the other place
+  });
+  tft.waitDMA();
+  tft.endWrite();
+  Serial.printf("photo %d: %s, %u ms\n", id, ok ? "painted" : "the simple way", (unsigned)(millis() - t0));
+  if (ok) return;
+
+  ok = fitPhoto(path, x, y, scale);                              // it did not work: the simple way
   if (ok) {
     tft.setClipRect(0, STRIP_H, 320, 240 - STRIP_H);
     ok = jpgTo(tft, path, x, y, scale);
@@ -2027,8 +2304,8 @@ void turnPhoto(int k, int to, int dir) {
   int n = photoCount;
   int id = to >= 0 && to < n ? photoIds[to] : -1;
   uint16_t* block[2];
+  if (id >= 0) makeThumb(id, thumbOther);                        // first this: it needs memory too, but gives it back
   for (auto& b : block) b = (uint16_t*)heap_caps_malloc(320 * 8 * 2, MALLOC_CAP_DMA);
-  if (id >= 0) makeThumb(id, thumbOther);
   if (block[0] && block[1]) {
     int total = id >= 0 ? 420 : 320, frames = 0;
     for (uint32_t t0 = millis(); ; frames++) {
