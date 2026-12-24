@@ -18,7 +18,7 @@
 // The opening. \n = new line. The number is a picture from emoji.h, -1 = no picture
 // Every text is here twice: Ukrainian and English
 volatile bool english = false;    // the language of the clock: she chooses it at the first start
-volatile int LOOK = 3;            // the design: 0 = Night, 2 = Night colourful, 3 = Glass (1 = light, not finished). /design changes it
+volatile int LOOK = 3;            // the design: 0 = Night, 2 = Night colourful, 3 = Glass, 1 = Day. /design changes it
 #define lang(ukrainian, inEnglish) (english ? (inEnglish) : (ukrainian))
 
 struct Intro { const char* text; int emoji; const char* en; };
@@ -348,6 +348,8 @@ LGFX_Sprite strip(&tft);    // 1/6 of the screen: everything is drawn here first
 const int STRIP_H = 40;
 const int HW = 120, HH = 108;       // heart size in pixels
 uint8_t topC[3], botC[3], bgC[3], cardC[3], btnC[3];   // current colours
+uint8_t WHITE_C[3] = {255, 255, 255};                    // the colour of the texts: white, or dark in the light design
+const uint8_t REAL_WHITE[3] = {255, 255, 255};
 int lastMinute = -1;
 TaskHandle_t clockTask;                               // the task that runs loop()
 volatile uint32_t heartUs = 0, heartCount = 0;          // for the log: time for one picture, pictures drawn
@@ -383,6 +385,13 @@ void updatePalette(int minuteOfDay) {
   hsvToRgb(hue + 20, 0.80f, 0.12f, bgC);    // background: dark tint (this screen makes dark colours bluer)
   hsvToRgb(hue,      0.75f, 0.36f, cardC);  // message card
   hsvToRgb(hue,      0.70f, 0.70f, btnC);   // button
+  memcpy(WHITE_C, REAL_WHITE, 3);
+  if (LOOK == 1) {                          // the light design: a pale background, white cards, dark texts
+    hsvToRgb(hue + 20, 0.07f, 1.00f, bgC);
+    hsvToRgb(hue + 45, 0.24f, 1.00f, btnC);
+    hsvToRgb(hue + 10, 0.75f, 0.30f, WHITE_C);
+    memcpy(cardC, REAL_WHITE, 3);
+  }
 }
 
 // ---------- the heart ----------
@@ -1319,10 +1328,10 @@ void command(const String& c) {
   } else if (c.startsWith("/remove_letter_")) {
     removeLetter(c.substring(15).toInt() - 1);
   } else if (c == "/design") {
-    LOOK = LOOK == 0 ? 2 : LOOK == 2 ? 3 : 0;
+    LOOK = LOOK == 0 ? 2 : LOOK == 2 ? 3 : LOOK == 3 ? 1 : 0;           // E, F, G, H
     prefs.putInt("look", LOOK);
     daysChanged = true;                       // draw everything again
-    tgSend(LOOK == 0 ? "🎨 Дизайн E: спокійний" : LOOK == 2 ? "🎨 Дизайн F: кольоровий" : "🎨 Дизайн G: скло");
+    tgSend(LOOK == 0 ? "🎨 Дизайн E: спокійний" : LOOK == 2 ? "🎨 Дизайн F: кольоровий" : LOOK == 3 ? "🎨 Дизайн G: скло" : "🎨 Дизайн H: світлий");
   } else if (c == "/touch") {
     touchAsk = true;
     tgSend("🎯 На годиннику будуть 20 хрестиків. Візьми щось тонке і не гостре (кришечку від ручки), торкнись центру кожного і тримай, поки він не зникне");
@@ -1651,7 +1660,6 @@ uint16_t rgb(const uint8_t c[3]) { return tft.color565(c[0], c[1], c[2]); }
 uint16_t blend(const uint8_t a[3], const uint8_t b[3], float t) {
   return tft.color565(mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t));
 }
-const uint8_t WHITE_C[3] = {255, 255, 255};
 
 // a flat heart: two circles and a triangle that touches them. r = radius of the circles
 void flatHeart(LGFX_Sprite& g, int cx, int cy, int r, uint16_t c) {
@@ -2198,7 +2206,7 @@ void drawStrip(int top) {
       strip.setTextSize(1);
       int w = strip.textWidth(t) + 18;                // wider when there are hours
       strip.fillSmoothRoundRect(8, 14 - top, w, 28, 14, rgb(cardC));
-      strip.setTextColor(TFT_WHITE);
+      strip.setTextColor(rgb(WHITE_C));
       strip.drawString(t, 8 + w / 2, 28 - top);
     }
   }
@@ -2242,7 +2250,7 @@ void drawStrip(int top) {
         strip.drawString(lang("Закрити", "Close"), 101, 205 - top);
         strip.drawWideLine(42, 200 - top, 52, 210 - top, 1, c);   // the x next to lang("Закрити", "Close")
         strip.drawWideLine(52, 200 - top, 42, 210 - top, 1, c);
-        strip.setTextColor(blend(cardC, loveSent ? WHITE_C : bgC, b));
+        strip.setTextColor(blend(cardC, loveSent || LOOK == 1 ? WHITE_C : bgC, b));
         strip.drawString(loveSent ? lang("Надіслано ❤", "Sent ❤") : lang("Надіслати ❤", "Send ❤"), 231, 205 - top);
       }
     }
@@ -2726,7 +2734,7 @@ void drawPhotoUI(LGFX_Sprite& g, int top, float pos, int n) {
       x += gap + (longer - 3) * near;
     }
   }
-  g.fillSmoothCircle(298, 22 - top, 15, rgb(cardC));             // the x: back to the clock
+  g.fillSmoothCircle(298, 22 - top, 15, rgb(LOOK == 1 ? botC : cardC));             // the x: back to the clock
   g.drawWideLine(292, 16 - top, 304, 28 - top, 1.3f, TFT_WHITE);
   g.drawWideLine(304, 16 - top, 292, 28 - top, 1.3f, TFT_WHITE);
 }
@@ -2891,13 +2899,13 @@ void drawReason(int top) {
   strip.setFont(&ukFont);
   strip.setTextSize(1);
   strip.setTextDatum(middle_center);
-  label(lang("Маленьке нагадування", "A little reminder"), 150, 22 - top, blend(topC, WHITE_C, 0.3f));
+  label(lang("Маленьке нагадування", "A little reminder"), 150, 22 - top, blend(topC, WHITE_C, LOOK == 1 ? 0.7f : 0.3f));
   int step = reasonLines > 6 ? 21 : 26;
   for (int k = 0; k < reasonLines; k++)
-    label(reasonLine[k].c_str(), 160, 135 + (2 * k - reasonLines + 1) * step / 2 - top, TFT_WHITE);
+    label(reasonLine[k].c_str(), 160, 135 + (2 * k - reasonLines + 1) * step / 2 - top, rgb(WHITE_C));
   strip.fillSmoothCircle(298, 22 - top, 15, rgb(btnC));          // the x
-  strip.drawWideLine(292, 16 - top, 304, 28 - top, 1.3f, TFT_WHITE);
-  strip.drawWideLine(304, 16 - top, 292, 28 - top, 1.3f, TFT_WHITE);
+  strip.drawWideLine(292, 16 - top, 304, 28 - top, 1.3f, rgb(WHITE_C));
+  strip.drawWideLine(304, 16 - top, 292, 28 - top, 1.3f, rgb(WHITE_C));
 
   if (!foilGone && top + STRIP_H > FY && top < FY + FH * 2) {
     // the foil is painted in the memory of the big heart, which is free now, then copied where it's not rubbed off
@@ -2906,16 +2914,16 @@ void drawReason(int top) {
     static uint16_t shade[136];                                  // the gradient, from the top left to the bottom right
     if (top < FY) for (int k = 0; k < 136; k++) {
       float t = k / 135.0f;
-      shade[k] = __builtin_bswap16(t < 0.5f ? blend(topC, WHITE_C, 0.35f - 0.7f * t) : blend(topC, btnC, 2 * t - 1));
+      shade[k] = __builtin_bswap16(t < 0.5f ? blend(topC, REAL_WHITE, 0.35f - 0.7f * t) : blend(topC, btnC, 2 * t - 1));
     }
     for (int y = 0; y < STRIP_H; y++)
       for (int x = FX; x < FX + FW * 2; x++) paint[y * 320 + x] = shade[(x + top + y) >> 2];
     LGFX_Sprite foil(&tft);
     foil.setBuffer(paint, 320, STRIP_H, 16);
-    flatHeart(foil, 160, 100 - top, 20, blend(topC, WHITE_C, 0.75f));
+    flatHeart(foil, 160, 100 - top, 20, blend(topC, REAL_WHITE, 0.75f));
     foil.setFont(&ukFont);
     foil.setTextDatum(middle_center);
-    foil.setTextColor(rgb(bgC));
+    foil.setTextColor(rgb(LOOK == 1 ? WHITE_C : bgC));
     foil.drawString(lang("Зітри пальцем", "Scratch here"), 160, 176 - top);
     for (int y = 0; y < STRIP_H; y++) {
       int j = (top + y - FY) >> 1;
@@ -3028,7 +3036,7 @@ void reasonLoop() {
 // the whole sheet, a magnified part of it, or a piece of the big picture for Telegram.
 const int SHEET_W = 320, SHEET_H = 192, SHEET_Y = 48;            // the sheet starts at this row, the buttons are above it:
                                                                  // our glass has a small crack near the top edge
-const uint8_t PEN[5][3] = {{14, 10, 16}, {255, 255, 255}, {255, 92, 122}, {255, 206, 84}, {96, 190, 255}};   // the sheet and 4 pens
+uint8_t PEN[5][3] = {{14, 10, 16}, {255, 255, 255}, {255, 92, 122}, {255, 206, 84}, {96, 190, 255}};   // the sheet and 4 pens
 const float PEN_R = 2.4f, ERASER_R = 10;                         // how thick they are (half of it, in pixels)
 const float ZOOM = 2.5f;                                         // the magnifier
 bool sketchOn = false;            // the page is open
@@ -3423,7 +3431,7 @@ void drawSketchTools() {
   for (int part = 0; part < 2; part++) {
     LGFX_Sprite& s = sketchCanvas(24);
     int c = 24 - part * 24;                                      // the middle of the buttons
-    uint16_t back = rgb(bgC), card = rgb(cardC), white = TFT_WHITE, pale = blend(cardC, WHITE_C, 0.35f);
+    uint16_t back = rgb(bgC), card = LOOK == 1 ? blend(bgC, botC, 0.13f) : rgb(cardC), white = rgb(WHITE_C), pale = blend(cardC, WHITE_C, 0.35f);
     auto box = [&](int x, bool on) {                             // a small button; on = with a white frame
       if (on) { s.fillSmoothRoundRect(x - 2, c - 18, 36, 36, 13, white); s.fillSmoothRoundRect(x, c - 16, 32, 32, 11, back); }
       else s.fillSmoothRoundRect(x, c - 16, 32, 32, 11, card);
@@ -3461,7 +3469,7 @@ void drawSketchTools() {
     if (!big) s.drawWideLine(234, c - 4.5f, 234, c + 0.5f, 0.7f, white);
 
     s.fillSmoothRoundRect(258, c - 17, 56, 34, 15, sketchEmpty ? card : rgb(topC));   // send: a paper plane
-    uint16_t ink = sketchEmpty ? pale : back;
+    uint16_t ink = sketchEmpty ? pale : LOOK == 1 ? white : back;
     if (sendLook == 1) for (int k = -1; k <= 1; k++) s.fillSmoothCircle(286 + k * 11, c, 3, ink);
     else if (sendLook == 2) { s.drawWideLine(286, c - 9, 286, c + 2, 1.8f, ink); s.fillSmoothCircle(286, c + 8, 2, ink); }
     else {
@@ -3517,6 +3525,12 @@ bool sketchLift;                  // the finger that opened the page is still on
 void openSketch() {
   dots = (uint32_t*)malloc(MAX_DOTS * 4);
   if (!dots) return;                                             // no memory now: next time
+  const uint8_t LIGHT[3][3] = {{255, 251, 248}, {58, 34, 62}, {240, 160, 20}}, DARK[3][3] = {{14, 10, 16}, {255, 255, 255}, {255, 206, 84}};
+  for (int c = 0; c < 3; c++) {                                  // light design: a white sheet, so a dark pen instead of the white one
+    PEN[0][c] = (LOOK == 1 ? LIGHT : DARK)[0][c];
+    PEN[1][c] = (LOOK == 1 ? LIGHT : DARK)[1][c];
+    PEN[3][c] = (LOOK == 1 ? LIGHT : DARK)[2][c];
+  }
   for (int v = 0; v < 16; v++) {
     int pen = v && v < 13 ? (v - 1) / 3 + 1 : 0;
     sketchLook[v] = __builtin_bswap16(blend(PEN[0], PEN[pen], pen ? ((v - 1) % 3 + 1) / 3.0f : 0));
