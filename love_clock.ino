@@ -484,13 +484,17 @@ bool sendMenu() {
 }
 
 // ---------- little reminders (/reason) ----------
-// Every reminder is a file: /r0.txt, /r1.txt... They wait in line: reasonFirst is the one behind the small
-// heart on the screen, reasonNext is the number the next new one will get.
-volatile int reasonFirst = 0, reasonNext = 0;
+// Every reminder is a file: /r0.txt, /r1.txt... reasonIds holds the numbers of those she hasn't read yet,
+// from the oldest to the newest. Each of the first 6 has its own small heart on the screen.
+const int MAX_REASONS = 30, REASON_LETTERS = 180;
+int32_t reasonIds[MAX_REASONS];
+volatile int reasonCount = 0;
+int reasonNext = 0;                   // the number for the next new one
+volatile int reasonOpen = -1;         // the one on the scratch card now
+volatile uint32_t reasonVersion = 1;  // grows when the list changes, so loop() knows it must look again
 volatile bool reasonOn = false;       // the scratch card is on the screen
 volatile bool reasonRead = false;     // loop -> Telegram task: "she has read it"
 bool askedReason = false;             // Ihor wrote /reason: his next message is the reminder
-const int MAX_REASONS = 30, REASON_LETTERS = 180;
 
 String loadReason(int id) {
   char path[16];
@@ -508,6 +512,31 @@ void deleteReason(int id) {
   if (LittleFS.exists(path)) LittleFS.remove(path);
 }
 
+// after a start: which reminders are still in the storage?
+void loadReasonList() {
+  reasonNext = prefs.getInt("rnext", 0);
+  for (int id = prefs.getInt("rfirst", 0); id < reasonNext && reasonCount < MAX_REASONS; id++) {
+    char path[16];
+    snprintf(path, sizeof(path), "/r%d.txt", id);
+    if (LittleFS.exists(path)) { reasonIds[reasonCount] = id; reasonCount = reasonCount + 1; }
+  }
+}
+
+// take one out of the list and delete its file
+void dropReason(int id) {
+  portENTER_CRITICAL(&photoLock);
+  int k = 0;
+  while (k < reasonCount && reasonIds[k] != id) k++;
+  if (k < reasonCount) {
+    for (; k + 1 < reasonCount; k++) reasonIds[k] = reasonIds[k + 1];
+    reasonCount = reasonCount - 1;
+  }
+  portEXIT_CRITICAL(&photoLock);
+  prefs.putInt("rfirst", reasonCount ? reasonIds[0] : reasonNext);
+  deleteReason(id);
+  reasonVersion = reasonVersion + 1;
+}
+
 void addReason(const String& text) {
   static char buf[800];
   char reply[120], path[16];
@@ -523,25 +552,33 @@ void addReason(const String& text) {
     tgSend(reply);
     return;
   }
-  if (reasonNext - reasonFirst >= MAX_REASONS) { tgSend("⚠️ У черзі вже 30 нагадувань"); return; }
-  snprintf(path, sizeof(path), "/r%d.txt", (int)reasonNext);
+  if (reasonCount >= MAX_REASONS) { tgSend("⚠️ У черзі вже 30 нагадувань"); return; }
+  snprintf(path, sizeof(path), "/r%d.txt", reasonNext);
   File f = LittleFS.open(path, "w");
   bool ok = f && f.print(buf) == strlen(buf);
   if (f) f.close();
   if (!ok) { tgSend("⚠️ Не вийшло зберегти. Спробуй ще раз"); return; }
-  reasonNext = reasonNext + 1;
+  portENTER_CRITICAL(&photoLock);
+  reasonIds[reasonCount] = reasonNext;
+  reasonCount = reasonCount + 1;
+  portEXIT_CRITICAL(&photoLock);
+  reasonNext++;
   prefs.putInt("rnext", reasonNext);
-  int waiting = reasonNext - reasonFirst;
-  if (waiting == 1) tgSend("❤️ Маленьке сердечко вже на екрані");
-  else { snprintf(reply, sizeof(reply), "❤️ Збережено. Нагадувань у черзі: %d", waiting); tgSend(reply); }
+  reasonVersion = reasonVersion + 1;
+  if (reasonCount == 1) tgSend("❤️ Маленьке сердечко вже на екрані");
+  else if (reasonCount <= 6) { snprintf(reply, sizeof(reply), "❤️ Сердечок на екрані: %d", (int)reasonCount); tgSend(reply); }
+  else {
+    snprintf(reply, sizeof(reply), "❤️ Збережено. На екрані 6 сердечок, ще чекають: %d", reasonCount - 6);
+    tgSend(reply);
+  }
 }
 
 void listReasons() {
-  if (reasonFirst == reasonNext) { tgSend("Черга порожня. Додати: /reason"); return; }
+  if (reasonCount == 0) { tgSend("Нагадувань немає. Додати: /reason"); return; }
   String all = "Чекають на Аліску:\n";
   int n = 1;
-  for (int id = reasonFirst; id < reasonNext; id++) {
-    all += "\n" + String(n++) + ". " + loadReason(id);
+  for (int k = 0; k < reasonCount; k++) {
+    all += "\n" + String(n++) + ". " + loadReason(reasonIds[k]);
     if (all.length() > 3000) { tgSend(all.c_str()); all = String(); }     // Telegram has a limit for one message
   }
   all += "\n\nВидалити останнє: /reason_undo";
@@ -740,10 +777,10 @@ void command(const String& c) {
   } else if (c == "/reasons") {
     listReasons();
   } else if (c == "/reason_undo") {
-    int last = reasonNext - 1;
-    if (last < reasonFirst) tgSend("Черга порожня");
-    else if (last == reasonFirst && reasonOn) tgSend("Запізно, вона вже його відкрила 🙂");
-    else { reasonNext = last; prefs.putInt("rnext", last); deleteReason(last); tgSend("🗑 Видалено"); }
+    int last = reasonCount ? reasonIds[reasonCount - 1] : -1;
+    if (last < 0) tgSend("Нагадувань немає");
+    else if (reasonOn && last == reasonOpen) tgSend("Запізно, вона вже його відкрила 🙂");
+    else { dropReason(last); tgSend("🗑 Видалено"); }
   } else if (c == "/photos" || c == "/remove") {
     listPhotos();
   } else if (c == "/remove_all") {
@@ -979,30 +1016,75 @@ void flatHeart(LGFX_Sprite& g, int cx, int cy, int r, uint16_t c) {
   g.drawWideLine(cx + px, cy + py, cx, tip, 0.6f, c);
 }
 
-// the small heart with a reminder. It floats in a free place left or right of the big heart
-int miniX = 50, miniY = 100;
-bool miniOn = false;
+// the small hearts with reminders. There are 8 free places: 4 on the left and 4 on the right of the big heart
+const int MINIS = 6;
+int miniId[MINIS] = {-1, -1, -1, -1, -1, -1};     // which reminder this heart brings, -1 = no heart
+int miniX[MINIS], miniY[MINIS], miniPlace[MINIS];
 const uint8_t MINI_C[3] = {255, 72, 104};
 
-void placeMini() {
-  bool left = random(0, 2);
-  miniX = left ? random(28, 72) : random(250, 293);
-  miniY = random(74, 140);
+// compare the hearts with the list: remove old ones, add new ones in random free places. true = something changed
+bool updateMinis() {
+  static uint32_t seen = 0;
+  if (seen == reasonVersion) return false;
+  seen = reasonVersion;
+  int32_t ids[MAX_REASONS];
+  portENTER_CRITICAL(&photoLock);
+  int n = reasonCount;
+  memcpy(ids, reasonIds, sizeof(ids));
+  portEXIT_CRITICAL(&photoLock);
+
+  uint8_t taken = 0;                                             // one bit for each place
+  for (int m = 0; m < MINIS; m++) {
+    bool alive = false;
+    for (int k = 0; k < n; k++) if (ids[k] == miniId[m]) alive = true;
+    if (!alive) miniId[m] = -1;
+    else taken |= 1 << miniPlace[m];
+  }
+  for (int k = 0; k < n; k++) {
+    int empty = -1;
+    bool shown = false;
+    for (int m = 0; m < MINIS; m++) { if (miniId[m] == ids[k]) shown = true; if (miniId[m] < 0) empty = m; }
+    if (shown) continue;
+    if (empty < 0) break;                                        // 6 hearts already: the others wait
+    int place;
+    do place = random(0, 8); while (taken >> place & 1);
+    taken |= 1 << place;
+    static const int ROW[4] = {64, 108, 152, 215};
+    miniId[empty] = ids[k];
+    miniPlace[empty] = place;
+    miniX[empty] = place < 4 ? random(28, 70) : random(252, 293);
+    miniY[empty] = ROW[place % 4] + (place % 4 < 3 ? random(-3, 4) : 0);
+  }
+  return true;
 }
 
-void drawMini(LGFX_Sprite& g, int x, int y) {
-  y += roundf(4 * sinf(millis() * 0.0026f));
+void drawMini(LGFX_Sprite& g, int m, int x, int y) {
+  y += roundf(4 * sinf(millis() * 0.0026f + m * 1.7f));          // each one floats in its own rhythm
   flatHeart(g, x, y, 9, rgb(MINI_C));
   g.fillSmoothCircle(x - 10, y - 3, 2, TFT_WHITE);
 }
 
-void drawMiniOnly() {
+void drawMinisOnly() {
   static LGFX_Sprite box(&tft);
-  if (!box.getBuffer()) { box.setColorDepth(16); if (!box.createSprite(46, 44)) return; }
-  box.fillSprite(rgb(bgC));
-  drawMini(box, 23, 15);
-  box.pushSprite(miniX - 23, miniY - 15);
-  tft.waitDMA();
+  for (int m = 0; m < MINIS; m++) {
+    if (miniId[m] < 0) continue;
+    if (!box.getBuffer()) { box.setColorDepth(16); if (!box.createSprite(46, 38)) return; }
+    box.fillSprite(rgb(bgC));
+    drawMini(box, m, 23, 14);
+    box.pushSprite(miniX[m] - 23, miniY[m] - 14);
+    tft.waitDMA();
+  }
+}
+
+// which small heart is under the finger? -1 = none
+int miniAt(int x, int y) {
+  int best = -1, bestDist = 36 * 36;
+  for (int m = 0; m < MINIS; m++) {
+    if (miniId[m] < 0) continue;
+    int dx = x - miniX[m], dy = y - miniY[m] - 5, dist = dx * dx + dy * dy;
+    if (dist < bestDist) { bestDist = dist; best = m; }
+  }
+  return best;
 }
 
 float uiA = 1;                    // 0 = texts invisible, 1 = visible (the opening fades them in)
@@ -1304,7 +1386,9 @@ void drawStrip(int top) {
     strip.drawString(daysStr, 160, 213 - top);
   }
 
-  if (miniOn && e < 0.2f && uiA >= 1) drawMini(strip, miniX, miniY - top);
+  if (e < 0.2f && uiA >= 1)
+    for (int m = 0; m < MINIS; m++)
+      if (miniId[m] >= 0 && miniY[m] + 24 >= top && miniY[m] - 14 < top + STRIP_H) drawMini(strip, m, miniX[m], miniY[m] - top);
   if (e < 0.2f && uiA >= 1) {
     strip.fillSmoothRoundRect(136, 3 - top, 48, 4, 2, blend(bgC, WHITE_C, 0.35f));   // pull down here
     if (timerRun || watchRun) {                       // the timer or the stopwatch is working: a small label
@@ -1755,8 +1839,9 @@ void drawReasonRows(int from, int to) {
     if (top + STRIP_H > from && top <= to) drawReason(top);
 }
 
-void openReason() {
-  String text = loadReason(reasonFirst);
+void openReason(int id) {
+  reasonOpen = id;
+  String text = loadReason(id);
   strip.setFont(&ukFont);
   strip.setTextSize(1);
   reasonLines = 0;
@@ -1791,14 +1876,10 @@ void openReason() {
 }
 
 void closeReason() {
-  if (foilGone) {                                                // read: the next one can come
-    int id = reasonFirst;
-    reasonFirst = id + 1;
-    prefs.putInt("rfirst", reasonFirst);
-    deleteReason(id);
-  }
+  if (foilGone) dropReason(reasonOpen);                          // read: its heart disappears
   raining = false;
   reasonOn = false;                                              // not rubbed yet: the small heart stays
+  reasonOpen = -1;
 }
 
 // runs all the time while the card is on the screen
@@ -1985,9 +2066,8 @@ void setup() {
   storageOK = LittleFS.begin(true);            // photo storage (prepared by itself the first time)
   loadPhotoList();
   loadDays();
+  loadReasonList();
   lightUser = prefs.getInt("light", 0);
-  reasonFirst = prefs.getInt("rfirst", 0);
-  reasonNext = prefs.getInt("rnext", 0);
   introNow = prefs.getBool("intro", false);    // Ihor sent /gift: play the opening after this start
 
   // then the heart and the sprites, from the memory that is left
@@ -2076,7 +2156,7 @@ void loop() {
   if (reasonOn) {
     reasonLoop();
     if (!reasonOn) {                                            // closed: back to the clock
-      miniOn = false;
+      updateMinis();
       fadeLight(dayLight, 0);
       drawHeart(0, 1.0f);
       drawScreen();
@@ -2085,10 +2165,7 @@ void loop() {
     }
     return;
   }
-  static int placedFor = -1;
-  bool waiting = reasonFirst < reasonNext;
-  if (waiting && placedFor != reasonFirst) { placedFor = reasonFirst; placeMini(); }     // a new one: a new place
-  if (waiting != miniOn) { miniOn = waiting; redraw = true; }
+  if (updateMinis()) redraw = true;
 
   // ----- finger: a short tap, a long hold, or a swipe -----
   static uint32_t lastTap = 0, lastTouch = 0, downAt = 0;
@@ -2178,8 +2255,8 @@ void loop() {
         if (!loveSent) { loveSent = true; sendLove = true; startRain(4); redraw = true; }
       }
       else close = true;
-    } else if (miniOn && openE <= 0 && abs(fingerX - miniX) < 34 && abs(fingerY - miniY - 5) < 36) {
-      openReason();                         // she tapped the small heart
+    } else if (openE <= 0 && miniAt(fingerX, fingerY) >= 0) {
+      openReason(miniId[miniAt(fingerX, fingerY)]);   // she tapped a small heart
       return;
     } else if (qCount > 0) {                // open the first message
       isOpen = true;
@@ -2302,6 +2379,6 @@ void loop() {
   if (redraw) { redraw = false; drawScreen(); }
   else {
     drawHeartOnly();
-    if (miniOn && openE <= 0) drawMiniOnly();
+    if (openE <= 0) drawMinisOnly();
   }
 }
