@@ -45,10 +45,10 @@ WiFiManager wm;         // the setup portal
 String tzChoice;        // "auto", "kyiv" or "warsaw"
 
 const char tzHtml[] =
-  "<p><b>Time zone:</b></p>"
-  "<input type='radio' name='tz' value='auto' checked> Automatic<br>"
-  "<input type='radio' name='tz' value='kyiv'> Kyiv<br>"
-  "<input type='radio' name='tz' value='warsaw'> Warsaw";
+  "<p><b>Часовий пояс:</b></p>"
+  "<input type='radio' name='tz' value='auto' checked> Автоматично<br>"
+  "<input type='radio' name='tz' value='kyiv'> Київ<br>"
+  "<input type='radio' name='tz' value='warsaw'> Варшава";
 WiFiManagerParameter tzParam(tzHtml);
 
 // found by the internet task, applied by loop()
@@ -93,6 +93,8 @@ public:
 };
 
 LGFX tft;  // our screen object
+lgfx::PointerWrapper ukData;
+lgfx::VLWfont ukFont;        // our font with Ukrainian letters
 
 // Where is the finger? This touchscreen reports y upside down and squeezed (top = 133, bottom = 0),
 // and x a little to the left. The numbers come from real touches on buttons whose places we know.
@@ -105,15 +107,17 @@ bool readTouch(int32_t& x, int32_t& y) {
 
 void showMsg(const char* line1, const char* line2) {
   tft.fillScreen(TFT_BLACK);
+  tft.setFont(&ukFont);
   tft.setTextDatum(middle_center);
-  tft.setTextSize(2);
-  tft.drawString(line1, 160, 100);
-  tft.drawString(line2, 160, 130);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE);
+  tft.drawString(line1, 160, 104);
+  tft.drawString(line2, 160, 134);
 }
 
 // runs when the portal starts: tell her what to do
 void onPortalStart(WiFiManager* m) {
-  showMsg("Connect your phone to", "LoveClock-Setup Wi-Fi");
+  showMsg("Під'єднай телефон до Wi-Fi", "LoveClock-Setup");
 }
 
 // runs when she presses Save on the page
@@ -125,8 +129,6 @@ void onSaveParams() {
 LGFX_Sprite heart(&tft);    // off-screen canvas for the heart
 LGFX_Sprite strip(&tft);    // 1/6 of the screen: everything is drawn here first, so nothing flickers
 const int STRIP_H = 40;
-lgfx::PointerWrapper ukData;
-lgfx::VLWfont ukFont;        // our font with Ukrainian letters
 const int HW = 120, HH = 108;       // heart size in pixels
 uint8_t topC[3], botC[3], bgC[3], cardC[3], btnC[3];   // current colours
 int lastMinute = -1;
@@ -463,6 +465,8 @@ void listPhotos() {
 // the list of commands behind the "Menu" button in Ihor's chat with the bot
 bool sendMenu() {
   String body = String("{\"scope\":{\"type\":\"chat\",\"chat_id\":") + MY_CHAT_ID + "},\"commands\":["
+    "{\"command\":\"reason\",\"description\":\"Маленьке нагадування\"},"
+    "{\"command\":\"reasons\",\"description\":\"Які нагадування ще чекають\"},"
     "{\"command\":\"photos\",\"description\":\"Показати всі фото на годиннику\"},"
     "{\"command\":\"remove\",\"description\":\"Видалити фото\"},"
     "{\"command\":\"intro\",\"description\":\"Показати заставку зараз\"},"
@@ -471,14 +475,92 @@ bool sendMenu() {
   return tgRequest("setMyCommands", body, answer) == 200;
 }
 
+// ---------- little reminders (/reason) ----------
+// Every reminder is a file: /r0.txt, /r1.txt... They wait in line: reasonFirst is the one behind the small
+// heart on the screen, reasonNext is the number the next new one will get.
+volatile int reasonFirst = 0, reasonNext = 0;
+volatile bool reasonOn = false;       // the scratch card is on the screen
+volatile bool reasonRead = false;     // loop -> Telegram task: "she has read it"
+bool askedReason = false;             // Ihor wrote /reason: his next message is the reminder
+const int MAX_REASONS = 30, REASON_LETTERS = 180;
+
+String loadReason(int id) {
+  char path[16];
+  snprintf(path, sizeof(path), "/r%d.txt", id);
+  if (!LittleFS.exists(path)) return String();
+  File f = LittleFS.open(path, "r");
+  String text = f.readString();
+  f.close();
+  return text;
+}
+
+void deleteReason(int id) {
+  char path[16];
+  snprintf(path, sizeof(path), "/r%d.txt", id);
+  if (LittleFS.exists(path)) LittleFS.remove(path);
+}
+
+void addReason(const String& text) {
+  static char buf[800];
+  char reply[120], path[16];
+  strncpy(buf, text.c_str(), sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = 0;
+  cleanText(buf);
+  int letters = 0;
+  for (char* c = buf; *c; c++) if ((*c & 0xC0) != 0x80) letters++;       // Ukrainian letters take 2 bytes
+  if (letters == 0) { askedReason = true; tgSend("Тут немає тексту. Напиши нагадування словами"); return; }
+  if (letters > REASON_LETTERS) {
+    askedReason = true;
+    snprintf(reply, sizeof(reply), "Задовге: %d символів, а вміщується %d. Напиши коротше", letters, REASON_LETTERS);
+    tgSend(reply);
+    return;
+  }
+  if (reasonNext - reasonFirst >= MAX_REASONS) { tgSend("⚠️ У черзі вже 30 нагадувань"); return; }
+  snprintf(path, sizeof(path), "/r%d.txt", (int)reasonNext);
+  File f = LittleFS.open(path, "w");
+  bool ok = f && f.print(buf) == strlen(buf);
+  if (f) f.close();
+  if (!ok) { tgSend("⚠️ Не вийшло зберегти. Спробуй ще раз"); return; }
+  reasonNext = reasonNext + 1;
+  prefs.putInt("rnext", reasonNext);
+  int waiting = reasonNext - reasonFirst;
+  if (waiting == 1) tgSend("❤️ Маленьке сердечко вже на екрані");
+  else { snprintf(reply, sizeof(reply), "❤️ Збережено. Нагадувань у черзі: %d", waiting); tgSend(reply); }
+}
+
+void listReasons() {
+  if (reasonFirst == reasonNext) { tgSend("Черга порожня. Додати: /reason"); return; }
+  String all = "Чекають на Аліску:\n";
+  int n = 1;
+  for (int id = reasonFirst; id < reasonNext; id++) {
+    all += "\n" + String(n++) + ". " + loadReason(id);
+    if (all.length() > 3000) { tgSend(all.c_str()); all = String(); }     // Telegram has a limit for one message
+  }
+  all += "\n\nВидалити останнє: /reason_undo";
+  tgSend(all.c_str());
+}
+
 // commands for Ihor only
 void command(const String& c) {
+  askedReason = false;                        // another command: forget the unfinished /reason
   if (c == "/gift") {
     prefs.putBool("intro", true);
     tgSend("🎁 Готово. Вимкни годинник: заставка зіграє один раз, коли його увімкнуть наступного разу і він знайде Wi-Fi");
   } else if (c == "/intro") {
     introNow = true;
     tgSend("🎬 Показую заставку");
+  } else if (c == "/reason") {
+    askedReason = true;
+    tgSend("✍️ Напиши нагадування наступним повідомленням (до 180 символів)");
+  } else if (c.startsWith("/reason ") || c.startsWith("/reason\n")) {
+    addReason(c.substring(8));
+  } else if (c == "/reasons") {
+    listReasons();
+  } else if (c == "/reason_undo") {
+    int last = reasonNext - 1;
+    if (last < reasonFirst) tgSend("Черга порожня");
+    else if (last == reasonFirst && reasonOn) tgSend("Запізно, вона вже його відкрила 🙂");
+    else { reasonNext = last; prefs.putInt("rnext", last); deleteReason(last); tgSend("🗑 Видалено"); }
   } else if (c == "/photos" || c == "/remove") {
     listPhotos();
   } else if (c == "/remove_all") {
@@ -487,8 +569,8 @@ void command(const String& c) {
   } else if (c.startsWith("/remove_")) {
     tgSend(removePhoto(c.substring(8).toInt()) ? "🗑 Видалено" : "Такого фото вже немає");
   } else {
-    char reply[330];
-    snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/gift – підготувати як подарунок\n"
+    char reply[480];
+    snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/reason – маленьке нагадування\n/reasons – які ще чекають\n/gift – підготувати як подарунок\n"
              "/intro – показати заставку зараз\n/photos – усі фото, і як їх видалити\n\nФото: %d з %d", (int)photoCount, MAXP);
     tgSend(reply);
   }
@@ -525,6 +607,7 @@ bool tgCheckMessages() {
     doc.clear();                                                // free the memory before the next request
     if (photo.length()) takePhoto(photo, caption, group);
     else if (text[0] == '/') command(text);
+    else if (text.length() && askedReason) { askedReason = false; addReason(text); }
     else if (text.length()) { deliver(text); tgSend("💌 Доставлено на годинник"); }
     else tgSend("Я розумію тільки текст і фото 🙂");
     break;                                                      // we ask for one message at a time
@@ -596,6 +679,7 @@ void telegramTask(void*) {
       if (readNotify && tgSend("👀 Аліска прочитала твоє повідомлення")) readNotify = false;
       if (sendHeart && tgSend("Аліска думає про тебе ❤️")) sendHeart = false;
       if (sendLove && tgSend("Аліска надіслала тобі сердечко ❤️")) sendLove = false;
+      if (reasonRead && tgSend("Аліска прочитала твоє маленьке нагадування ❤️")) reasonRead = false;
       if (!menuSent) menuSent = sendMenu();
       more = tgCheckMessages();
     }
@@ -687,7 +771,7 @@ void loadPage() {
 }
 
 // ---------- drawing ----------
-char timeStr[6] = "", dateStr[64] = "", daysStr[30] = "";
+char timeStr[6] = "", dateStr[64] = "", daysStr[48] = "";
 float openE = 0;                  // 0 = clock screen, 1 = message open, in between = moving
 
 float lerpf(float a, float b, float t) { return a + (b - a) * t; }
@@ -697,6 +781,45 @@ uint16_t blend(const uint8_t a[3], const uint8_t b[3], float t) {
   return tft.color565(mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t));
 }
 const uint8_t WHITE_C[3] = {255, 255, 255};
+
+// a flat heart: two circles and a triangle that touches them. r = radius of the circles
+void flatHeart(LGFX_Sprite& g, int cx, int cy, int r, uint16_t c) {
+  float a = 0.88f * r, h = 2.1f * r, len = sqrtf(a * a + h * h);
+  float dir = atan2f(-h, a) + asinf(r / len), side = sqrtf(len * len - r * r);
+  int px = roundf(side * cosf(dir)), py = roundf(h + side * sinf(dir)), tip = cy + roundf(h);
+  g.fillSmoothCircle(cx - (int)roundf(a), cy, r, c);
+  g.fillSmoothCircle(cx + (int)roundf(a), cy, r, c);
+  g.fillTriangle(cx - px, cy + py, cx + px, cy + py, cx, tip, c);
+  g.fillTriangle(cx - px, cy + py, cx + px, cy + py, cx, cy, c);
+  g.drawWideLine(cx - px, cy + py, cx, tip, 0.6f, c);
+  g.drawWideLine(cx + px, cy + py, cx, tip, 0.6f, c);
+}
+
+// the small heart with a reminder. It floats in a free place left or right of the big heart
+int miniX = 50, miniY = 100;
+bool miniOn = false;
+const uint8_t MINI_C[3] = {255, 72, 104};
+
+void placeMini() {
+  bool left = random(0, 2);
+  miniX = left ? random(28, 72) : random(250, 293);
+  miniY = random(74, 140);
+}
+
+void drawMini(LGFX_Sprite& g, int x, int y) {
+  y += roundf(4 * sinf(millis() * 0.0026f));
+  flatHeart(g, x, y, 9, rgb(MINI_C));
+  g.fillSmoothCircle(x - 10, y - 3, 2, TFT_WHITE);
+}
+
+void drawMiniOnly() {
+  static LGFX_Sprite box(&tft);
+  if (!box.getBuffer()) { box.setColorDepth(16); if (!box.createSprite(46, 44)) return; }
+  box.fillSprite(rgb(bgC));
+  drawMini(box, 23, 15);
+  box.pushSprite(miniX - 23, miniY - 15);
+  tft.waitDMA();
+}
 
 float uiA = 1;                    // 0 = texts invisible, 1 = visible (the opening fades them in)
 
@@ -792,8 +915,8 @@ long warsawOffset() {
 // the other city: in Lviv she sees Warsaw, in Warsaw she sees Lviv
 void otherCity(const char*& name, char* out, size_t size) {
   long offset = warsawOffset();
-  name = "Warsaw";
-  if (clockOffset() == offset) { name = "Lviv"; offset += 3600; }
+  name = "Варшава";
+  if (clockOffset() == offset) { name = "Львів"; offset += 3600; }
   time_t t = time(nullptr) + offset;
   struct tm c;
   gmtime_r(&t, &c);
@@ -886,13 +1009,13 @@ void drawSettings(int oy) {
   strip.setTextDatum(middle_center);
 
   if (setPage == P_TILES) {
-    label("Settings", 160, 15 + oy, white);
+    label("Налаштування", 160, 15 + oy, white);
     strip.drawWideLine(293, 9 + oy, 304, 20 + oy, 1.2f, soft);   // the x
     strip.drawWideLine(304, 9 + oy, 293, 20 + oy, 1.2f, soft);
     const char* city;
     char cityTime[8];
     otherCity(city, cityTime, sizeof(cityTime));
-    const char* names[6] = {"Photos", "Timer", "Stopwatch", "Brightness", city, "Wi-Fi"};
+    const char* names[6] = {"Фото", "Таймер", "Секундомір", "Яскравість", city, "Wi-Fi"};
     for (int k = 0; k < 6; k++) {
       int x = 6 + k % 3 * 104, y = 32 + k / 3 * 98;
       if (y + oy > STRIP_H || y + 90 + oy < 0) continue;         // not in this strip
@@ -901,23 +1024,26 @@ void drawSettings(int oy) {
       uint16_t back = blend(on ? topC : cardC, WHITE_C, press ? 0.25f : 0);
       strip.fillSmoothRoundRect(x, y + oy, 100, 90, 16, back);
       icon(k, x + 50, y + 24 + oy, on ? bg : soft, back);
+      int wide = strip.textWidth(names[k]);
+      if (wide > 88) strip.setTextSize(88.0f / wide);            // a long word: a little smaller
       label(names[k], x + 50, y + 54 + oy, on ? bg : white);
-      if (k == 0) snprintf(t, sizeof(t), photoCount ? "%d" : "none yet", (int)photoCount);
+      strip.setTextSize(1);
+      if (k == 0) snprintf(t, sizeof(t), photoCount ? "%d" : "ще немає", (int)photoCount);
       if (k == 1) minSec(timerNow() + 999, t, sizeof(t));
       if (k == 2) minSec(watchNow(), t, sizeof(t));
-      if (k == 3) { if (lightUser) snprintf(t, sizeof(t), "%d%%", lightUser * 100 / 255); else snprintf(t, sizeof(t), "Auto"); }
+      if (k == 3) { if (lightUser) snprintf(t, sizeof(t), "%d%%", lightUser * 100 / 255); else snprintf(t, sizeof(t), "Авто"); }
       if (k == 4) snprintf(t, sizeof(t), "%s", cityTime);
-      if (k == 5) snprintf(t, sizeof(t), "%s", WiFi.status() == WL_CONNECTED ? "Online" : "Offline");
+      if (k == 5) snprintf(t, sizeof(t), "%s", WiFi.status() == WL_CONNECTED ? "Є зв'язок" : "Немає");
       label(t, x + 50, y + 75 + oy, on ? bg : soft);
     }
   } else {
     if (!alertOn) {
       strip.drawWideLine(16, 20 + oy, 9, 27 + oy, 1.4f, soft);     // back
       strip.drawWideLine(9, 27 + oy, 16, 34 + oy, 1.4f, soft);
-      label("Back", 45, 27 + oy, soft);
+      label("Назад", 51, 27 + oy, soft);
     }
-    const char* titles[] = {"", "Timer", "Stopwatch", "Brightness", "Wi-Fi"};
-    label(alertOn ? "Time's up!" : titles[setPage], 170, 27 + oy, white);
+    const char* titles[] = {"", "Таймер", "Секундомір", "Яскравість", "Wi-Fi"};
+    label(alertOn ? "Час вийшов!" : titles[setPage], 170, 27 + oy, white);
   }
 
   if (setPage == P_TIMER) {
@@ -925,19 +1051,19 @@ void drawSettings(int oy) {
     snprintf(t, sizeof(t), "%02u:%02u:%02u", sec / 3600, sec / 60 % 60, sec % 60);
     if (!alertOn) {                                              // the part that + and - change
       strip.fillSmoothRoundRect(70 + timerUnit * 64, 74 + oy, 52, 58, 14, card);
-      const char* units[] = {"hours", "min", "sec"};
+      const char* units[] = {"год", "хв", "сек"};
       label(units[timerUnit], 96 + timerUnit * 64, 146 + oy, soft);
     }
     bigDigits(t, 160, 103 + oy, 0.92f);
-    if (alertOn) button("OK", 10, 168, 300, 56, true, oy);
+    if (alertOn) button("Добре", 10, 168, 300, 56, true, oy);
     else {
       button("", 8, 74, 56, 58, false, oy);
       button("", 256, 74, 56, 58, false, oy);
       strip.drawWideLine(27, 103 + oy, 45, 103 + oy, 1.6f, white);     // -
       strip.drawWideLine(275, 103 + oy, 293, 103 + oy, 1.6f, white);   // +
       strip.drawWideLine(284, 94 + oy, 284, 112 + oy, 1.6f, white);
-      button(timerRun ? "Pause" : "Start", 10, 168, 145, 56, true, oy);
-      button("Reset", 165, 168, 145, 56, false, oy);
+      button(timerRun ? "Пауза" : "Старт", 10, 168, 145, 56, true, oy);
+      button("Скинути", 165, 168, 145, 56, false, oy);
     }
   }
   if (setPage == P_WATCH) {
@@ -945,8 +1071,8 @@ void drawSettings(int oy) {
     snprintf(t, sizeof(t), "%02u:%02u:%02u.%u", (unsigned)(ms / 3600000), (unsigned)(ms / 60000 % 60),
              (unsigned)(ms / 1000 % 60), (unsigned)(ms / 100 % 10));
     bigDigits(t, 160, 103 + oy, 1.25f);
-    button(watchRun ? "Stop" : "Start", 10, 168, 145, 56, true, oy);
-    button("Reset", 165, 168, 145, 56, false, oy);
+    button(watchRun ? "Стоп" : "Старт", 10, 168, 145, 56, true, oy);
+    button("Скинути", 165, 168, 145, 56, false, oy);
   }
   if (setPage == P_LIGHT) {
     int w = 60 + (dayLight - 20) * 228 / 235;
@@ -955,16 +1081,16 @@ void drawSettings(int oy) {
     icon(3, 44, 95 + oy, bg, rgb(topC));
     snprintf(t, sizeof(t), "%d%%", dayLight * 100 / 255);
     label(t, 160, 146 + oy, white);
-    button("Auto: dimmer at night", 10, 168, 300, 56, lightUser == 0, oy);
+    button("Авто: вночі темніше", 10, 168, 300, 56, lightUser == 0, oy);
   }
   if (setPage == P_WIFI) {
     bool online = WiFi.status() == WL_CONNECTED;
-    snprintf(t, sizeof(t), "%s", online ? WiFi.SSID().c_str() : "Not connected");
+    snprintf(t, sizeof(t), "%s", online ? WiFi.SSID().c_str() : "Немає зв'язку");
     label(t, 160, 78 + oy, white);
     int power = WiFi.RSSI();
-    label(!online ? "Trying again by itself..." : power > -60 ? "Strong signal" : power > -75 ? "Good signal" : "Weak signal", 160, 104 + oy, soft);
-    label(wifiSure ? "It restarts, then use your phone" : "", 160, 142 + oy, white);
-    button(wifiSure ? "Yes, change Wi-Fi" : "Change Wi-Fi", 10, 168, 300, 56, wifiSure, oy);
+    label(!online ? "Пробую ще раз..." : power > -60 ? "Сильний сигнал" : power > -75 ? "Добрий сигнал" : "Слабкий сигнал", 160, 104 + oy, soft);
+    label(wifiSure ? "Я перезапущусь, візьми телефон" : "", 160, 142 + oy, white);
+    button(wifiSure ? "Так, змінити" : "Змінити Wi-Fi", 10, 168, 300, 56, wifiSure, oy);
   }
   strip.fillSmoothRoundRect(136, 232 + oy, 48, 4, 2, soft);      // pull here to close
 }
@@ -993,6 +1119,7 @@ void drawStrip(int top) {
     strip.drawString(daysStr, 160, 213 - top);
   }
 
+  if (miniOn && e < 0.2f && uiA >= 1) drawMini(strip, miniX, miniY - top);
   if (e < 0.2f && uiA >= 1) {
     strip.fillSmoothRoundRect(136, 3 - top, 48, 4, 2, blend(bgC, WHITE_C, 0.35f));   // pull down here
     if (timerRun || watchRun) {                       // the timer or the stopwatch is working: a small label
@@ -1028,7 +1155,7 @@ void drawStrip(int top) {
       strip.setFont(&ukFont);
       strip.setTextColor(txt);
       strip.setTextDatum(middle_left);
-      strip.drawString("From Ihor", 26, 72 - top);
+      strip.drawString("Від Ігоря", 26, 72 - top);
       for (int k = 0; k < pageLines; k++)
         strip.drawString(pageLine[k].c_str(), 26, 97 + (4 - pageLines) * 12 + k * 24 - top);
       strip.setTextDatum(middle_right);
@@ -1037,17 +1164,17 @@ void drawStrip(int top) {
       if (pageNext < pageLen || pagePhoto >= 0 || hasNext) {      // one wide button
         strip.fillSmoothRoundRect(24, 186 - top, 272, 38, 16, blend(cardC, btnC, b));
         strip.setTextColor(blend(btnC, WHITE_C, b));
-        strip.drawString(pageNext < pageLen ? "Next" : pagePhoto >= 0 ? "See photo" : "Next", 160, 205 - top);
+        strip.drawString(pageNext < pageLen ? "Далі" : pagePhoto >= 0 ? "Подивитись фото" : "Далі", 160, 205 - top);
       } else {                                                    // the last page: Close and a heart for Ihor
         strip.fillSmoothRoundRect(24, 186 - top, 130, 38, 16, blend(cardC, btnC, b));
         strip.fillSmoothRoundRect(166, 186 - top, 130, 38, 16, blend(cardC, loveSent ? cardC : topC, b));
         uint16_t c = blend(btnC, WHITE_C, b);
         strip.setTextColor(c);
-        strip.drawString("Close", 99, 205 - top);
-        strip.drawWideLine(56, 200 - top, 66, 210 - top, 1, c);   // the x next to "Close"
-        strip.drawWideLine(66, 200 - top, 56, 210 - top, 1, c);
+        strip.drawString("Закрити", 101, 205 - top);
+        strip.drawWideLine(42, 200 - top, 52, 210 - top, 1, c);   // the x next to "Закрити"
+        strip.drawWideLine(52, 200 - top, 42, 210 - top, 1, c);
         strip.setTextColor(blend(cardC, loveSent ? WHITE_C : bgC, b));
-        strip.drawString(loveSent ? "Sent ❤" : "Send ❤", 231, 205 - top);
+        strip.drawString(loveSent ? "Надіслано ❤" : "Надіслати ❤", 231, 205 - top);
       }
     }
   }
@@ -1107,7 +1234,8 @@ bool specialText(struct tm& now, char* out, size_t size) {
 
 void updateTexts(struct tm& now) {
   strftime(timeStr, sizeof(timeStr), "%H:%M", &now);
-  strftime(dateStr, sizeof(dateStr), "%a  %d.%m.%Y", &now);
+  static const char* const WEEK[] = {"Нд", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"};
+  snprintf(dateStr, sizeof(dateStr), "%s, %02d.%02d.%d", WEEK[now.tm_wday], now.tm_mday, now.tm_mon + 1, now.tm_year + 1900);
 
   time_t nowSec = time(nullptr);
   struct tm start = { };
@@ -1118,7 +1246,7 @@ void updateTexts(struct tm& now) {
   long ddate  = mktime(&start);
   long passedDays = (nowSec - ddate) / 3600 / 24;
   daysTogether = passedDays;
-  snprintf(daysStr, sizeof(daysStr), "%ld days together", passedDays);
+  snprintf(daysStr, sizeof(daysStr), "%ld %s разом", passedDays, plural(passedDays, "день", "дні", "днів"));
   specialToday = specialText(now, dateStr, sizeof(dateStr));     // on a special day it replaces the date
 }
 
@@ -1276,7 +1404,7 @@ void drawSharp(int id, int k, int n) {
   if (!ok) {
     tft.setFont(&ukFont); tft.setTextSize(1); tft.setTextDatum(middle_center);
     tft.setTextColor(TFT_WHITE);
-    tft.drawString("This photo can't be opened", 160, 120);
+    tft.drawString("Це фото не відкривається", 160, 120);
     tft.setFont(&fonts::Font0);
   }
 }
@@ -1357,6 +1485,173 @@ void turnPhoto(int k, int to, int dir) {
   free(block[0]); free(block[1]);
   if (id >= 0) { uint16_t* sw = thumbNow; thumbNow = thumbOther; thumbOther = sw; viewId = id; k = to; }
   drawSharp(viewId, k, n);
+}
+
+// ---------- the scratch card with a reminder ----------
+// The words lie under a pink foil. A map of small squares (2x2 pixels) remembers where she has rubbed it off.
+const int FX = 12, FY = 42, FW = 148, FH = 93;   // the foil: left, top, and its size in squares
+uint8_t rubbed[(FW * FH + 7) / 8];
+int rubbedCount = 0, foilTotal = 0;
+bool foilGone = false;
+String reasonLine[8];
+int reasonLines = 0;
+uint32_t reasonAt = 0;
+
+bool isRubbed(int i, int j) { int k = j * FW + i; return rubbed[k >> 3] >> (k & 7) & 1; }
+void rub(int i, int j) {
+  if (i < 0 || j < 0 || i >= FW || j >= FH || isRubbed(i, j)) return;
+  int k = j * FW + i;
+  rubbed[k >> 3] |= 1 << (k & 7);
+  rubbedCount++;
+}
+
+// rub a round place with the radius of a finger
+void rubAt(int x, int y) {
+  const int R = 10;
+  int ci = (x - FX) / 2, cj = (y - FY) / 2;
+  for (int j = -R; j <= R; j++)
+    for (int i = -R; i <= R; i++)
+      if (i * i + j * j <= R * R) rub(ci + i, cj + j);
+}
+
+void drawReason(int top) {
+  strip.fillSprite(rgb(cardC));
+  strip.setFont(&ukFont);
+  strip.setTextSize(1);
+  strip.setTextDatum(middle_center);
+  label("Маленьке нагадування", 150, 22 - top, blend(topC, WHITE_C, 0.3f));
+  int step = reasonLines > 6 ? 21 : 26;
+  for (int k = 0; k < reasonLines; k++)
+    label(reasonLine[k].c_str(), 160, 135 + (2 * k - reasonLines + 1) * step / 2 - top, TFT_WHITE);
+  strip.fillSmoothCircle(298, 22 - top, 15, rgb(btnC));          // the x
+  strip.drawWideLine(292, 16 - top, 304, 28 - top, 1.3f, TFT_WHITE);
+  strip.drawWideLine(304, 16 - top, 292, 28 - top, 1.3f, TFT_WHITE);
+
+  if (!foilGone && top + STRIP_H > FY && top < FY + FH * 2) {
+    // the foil is painted in the memory of the big heart, which is free now, then copied where it's not rubbed off
+    uint16_t* paint = (uint16_t*)heart.getBuffer();
+    uint16_t* out = (uint16_t*)strip.getBuffer();
+    static uint16_t shade[136];                                  // the gradient, from the top left to the bottom right
+    if (top < FY) for (int k = 0; k < 136; k++) {
+      float t = k / 135.0f;
+      shade[k] = __builtin_bswap16(t < 0.5f ? blend(topC, WHITE_C, 0.35f - 0.7f * t) : blend(topC, btnC, 2 * t - 1));
+    }
+    for (int y = 0; y < STRIP_H; y++)
+      for (int x = FX; x < FX + FW * 2; x++) paint[y * 320 + x] = shade[(x + top + y) >> 2];
+    LGFX_Sprite foil(&tft);
+    foil.setBuffer(paint, 320, STRIP_H, 16);
+    flatHeart(foil, 160, 100 - top, 20, blend(topC, WHITE_C, 0.75f));
+    foil.setFont(&ukFont);
+    foil.setTextDatum(middle_center);
+    foil.setTextColor(rgb(bgC));
+    foil.drawString("Зітри пальцем", 160, 176 - top);
+    for (int y = 0; y < STRIP_H; y++) {
+      int j = (top + y - FY) >> 1;
+      if (top + y < FY || j >= FH) continue;
+      for (int i = 0; i < FW; i++) {
+        if (isRubbed(i, j)) continue;
+        int k = y * 320 + FX + 2 * i;
+        out[k] = paint[k];
+        out[k + 1] = paint[k + 1];
+      }
+    }
+  }
+  drawRain(top);
+  strip.pushSprite(0, top);
+  tft.waitDMA();
+}
+
+// draw only the strips between these two rows
+void drawReasonRows(int from, int to) {
+  for (int top = 0; top < 240; top += STRIP_H)
+    if (top + STRIP_H > from && top <= to) drawReason(top);
+}
+
+void openReason() {
+  String text = loadReason(reasonFirst);
+  strip.setFont(&ukFont);
+  strip.setTextSize(1);
+  reasonLines = 0;
+  int pos = 0, len = text.length();
+  while (pos < len && reasonLines < 8) {                         // word by word into lines
+    String line;
+    while (pos < len) {
+      int sp = text.indexOf(' ', pos);
+      if (sp < 0) sp = len;
+      String test = line.length() ? line + " " + text.substring(pos, sp) : text.substring(pos, sp);
+      if (line.length() && strip.textWidth(test.c_str()) > 280) break;
+      line = test;
+      pos = sp + 1;
+    }
+    reasonLine[reasonLines++] = line;
+  }
+  memset(rubbed, 0, sizeof(rubbed));
+  rubbedCount = 0;
+  const int C = 9;                                               // round corners: the foil is "missing" there
+  for (int j = 0; j < C; j++)
+    for (int i = 0; i < C; i++)
+      if ((C - i) * (C - i) + (C - j) * (C - j) > C * C) { rub(i, j); rub(FW - 1 - i, j); rub(i, FH - 1 - j); rub(FW - 1 - i, FH - 1 - j); }
+  foilTotal = FW * FH - rubbedCount;
+  rubbedCount = 0;
+  foilGone = false;
+  raining = false;
+  reasonOn = true;
+  reasonAt = millis();
+  fadeLight(dayLight, 0);
+  drawReasonRows(0, 239);
+  fadeLight(0, dayLight);
+}
+
+void closeReason() {
+  if (foilGone) {                                                // read: the next one can come
+    int id = reasonFirst;
+    reasonFirst = id + 1;
+    prefs.putInt("rfirst", reasonFirst);
+    deleteReason(id);
+  }
+  raining = false;
+  reasonOn = false;                                              // not rubbed yet: the small heart stays
+}
+
+// runs all the time while the card is on the screen
+void reasonLoop() {
+  static bool touching = false;
+  static uint32_t downAt = 0, lastAt = 0, rainAt = 0;
+  static int32_t startX = 0, startY = 0, px = 0, py = 0;
+  uint32_t ms = millis();
+  int32_t x, y;
+  if (readTouch(x, y)) {
+    lastAt = reasonAt = ms;
+    if (!touching) { touching = true; downAt = ms; }
+    if (ms - downAt < 25) { startX = px = x; startY = py = y; return; }     // the first reading can be wrong
+    int dx = x - px, dy = y - py, dist = max(abs(dx), abs(dy));
+    if (!foilGone && startY > 38 && dist < 110) {
+      int steps = dist / 6 + 1;
+      for (int k = 1; k <= steps; k++) rubAt(px + dx * k / steps, py + dy * k / steps);
+      drawReasonRows(min(py, y) - 22, max(py, y) + 22);
+    }
+    px = x; py = y;
+  } else if (touching && ms - lastAt > 60) {
+    touching = false;
+    if (startX > 250 && startY < 54) { closeReason(); return; }             // the x
+  }
+  if (!foilGone && rubbedCount > foilTotal * 0.6f) {             // enough: the rest disappears by itself
+    for (int part = 0; part < 8; part++) {
+      for (int j = 0; j < FH; j++) for (int i = 0; i < FW; i++)
+        if (((i / 3 * 5 + j / 3 * 3) & 7) == part) rub(i, j);
+      drawReasonRows(FY, FY + FH * 2);
+    }
+    foilGone = true;
+    reasonRead = true;
+    startRain(6);
+    rainAt = ms = millis();
+  }
+  if (raining) {
+    moveRain((ms - rainAt) / 1000.0f);
+    rainAt = ms;
+    drawReasonRows(0, 239);
+  } else delay(3);
+  if (ms - reasonAt > 300000) closeReason();                     // forgotten for 5 minutes
 }
 
 // ---------- settings: what the finger does ----------
@@ -1445,7 +1740,7 @@ void connectWifi() {
   if (portal) prefs.putBool("portal", false);
 
   if (ssid.length() && !portal) {                         // we know a network: keep trying for up to 10 minutes
-    showMsg("Connecting to Wi-Fi...", "Hold screen for setup");
+    showMsg("Підключаюсь до Wi-Fi...", "Інша мережа? Тримай палець 2 с");
     WiFi.mode(WIFI_STA);
     uint32_t started = millis(), lastTry = 0, heldSince = 0;
     while (millis() - started < 600000) {
@@ -1481,6 +1776,9 @@ void setup() {
   tft.setBrightness(200);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
 
+  ukData.set(font_uk, sizeof(font_uk));
+  ukFont.loadFont(&ukData);                    // our Ukrainian font
+
   prefs.begin("clock", false);                 // open storage "clock"
   tzChoice = prefs.getString("tzmode", "auto"); // default: find it by the internet address
   loadQueue();                                 // messages that were waiting before the power went out
@@ -1497,6 +1795,8 @@ void setup() {
   storageOK = LittleFS.begin(true);            // photo storage (prepared by itself the first time)
   loadPhotoList();
   lightUser = prefs.getInt("light", 0);
+  reasonFirst = prefs.getInt("rfirst", 0);
+  reasonNext = prefs.getInt("rnext", 0);
   introNow = prefs.getBool("intro", false);    // Ihor sent /gift: play the opening after this start
 
   // then the heart and the sprites, from the memory that is left
@@ -1504,8 +1804,6 @@ void setup() {
   heart.createSprite(HW, HH);
   strip.setColorDepth(16);
   strip.createSprite(320, STRIP_H);
-  ukData.set(font_uk, sizeof(font_uk));
-  ukFont.loadFont(&ukData);                    // our Ukrainian font
   Serial.printf("photos: %d, storage %u of %u bytes used\n", (int)photoCount,
                 (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes());
   Serial.printf("usable memory: %u, biggest block %u\n",
@@ -1528,7 +1826,7 @@ void loop() {
   static uint32_t photoAt = 0, photoSince = 0, alertAt = 0;
 
   // ----- the opening -----
-  if (introNow && !isOpen && viewId < 0 && !setOpen && setE <= 0) {
+  if (introNow && !isOpen && viewId < 0 && !reasonOn && !setOpen && setE <= 0) {
     playIntro(now);
     introNow = false;
     prefs.putBool("intro", false);          // only once
@@ -1565,7 +1863,9 @@ void loop() {
   if (timerRun && timerNow() == 0) {
     timerRun = false;
     timerLeft = 0;
-    if (viewId >= 0) { viewId = -1; drawHeart(0, lerpf(1.0f, 0.36f, openE)); }
+    if (reasonOn) closeReason();
+    viewId = -1;
+    drawHeart(0, lerpf(1.0f, 0.36f, openE));                    // photos and the scratch card use its memory
     showSettings(true);
     setE = setFrom = 1;
     setPage = P_TIMER;
@@ -1574,6 +1874,24 @@ void loop() {
     startRain(60);
     redraw = true;
   }
+
+  // ----- little reminders -----
+  if (reasonOn) {
+    reasonLoop();
+    if (!reasonOn) {                                            // closed: back to the clock
+      miniOn = false;
+      fadeLight(dayLight, 0);
+      drawHeart(0, 1.0f);
+      drawScreen();
+      fadeLight(0, dayLight);
+      redraw = true;
+    }
+    return;
+  }
+  static int placedFor = -1;
+  bool waiting = reasonFirst < reasonNext;
+  if (waiting && placedFor != reasonFirst) { placedFor = reasonFirst; placeMini(); }     // a new one: a new place
+  if (waiting != miniOn) { miniOn = waiting; redraw = true; }
 
   // ----- finger: a short tap, a long hold, or a swipe -----
   static uint32_t lastTap = 0, lastTouch = 0, downAt = 0;
@@ -1663,6 +1981,9 @@ void loop() {
         if (!loveSent) { loveSent = true; sendLove = true; startRain(4); redraw = true; }
       }
       else close = true;
+    } else if (miniOn && openE <= 0 && abs(fingerX - miniX) < 34 && abs(fingerY - miniY - 5) < 36) {
+      openReason();                         // she tapped the small heart
+      return;
     } else if (qCount > 0) {                // open the first message
       isOpen = true;
       loveSent = false;
@@ -1781,5 +2102,8 @@ void loop() {
   lastFrame = frame;
   drawHeart(frame, lerpf(1.0f, 0.36f, openE));
   if (redraw) { redraw = false; drawScreen(); }
-  else drawHeartOnly();
+  else {
+    drawHeartOnly();
+    if (miniOn && openE <= 0) drawMiniOnly();
+  }
 }
