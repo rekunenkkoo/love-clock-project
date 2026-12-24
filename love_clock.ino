@@ -16,40 +16,45 @@
 
 // ========== WORDS: change them here ==========
 // The opening. \n = new line. The number is a picture from emoji.h, -1 = no picture
-// (its big font has only Ukrainian letters, digits and . , ! ? - to take less memory)
-struct Intro { const char* text; int emoji; };
+// Every text is here twice: Ukrainian and English
+volatile bool english = false;    // the language of the clock: she chooses it at the first start
+volatile int LOOK = 3;            // the design: 0 = Night, 2 = Night colourful, 3 = Glass (1 = light, not finished). /design changes it
+#define lang(ukrainian, inEnglish) (english ? (inEnglish) : (ukrainian))
+
+struct Intro { const char* text; int emoji; const char* en; };
 const Intro INTRO[] = {
-  {"Привіт, Аліско!", 0},
-  {"Ігор зробив мене\nспеціально для тебе", 1},
-  {"Він просив мене\nпереказати, що...", 2},
-  {"Він тебе неймовірно\nсильно любить", 3},
-  {"А також дуже сильно\nпишається тобою", 4},
-  {"Це ваше перше\nРіздво разом", 5},
-  {"Тепер я буду\nтвоїм помічником", 6},
-  {"Тож приємно\nпознайомитись!", 7},
+  {"Привіт, Аліско!", 0, "Hi, Aliska!"},
+  {"Ігор зробив мене\nспеціально для тебе", 1, "Ihor made me\nespecially for you"},
+  {"Він просив мене\nпереказати, що...", 2, "He asked me\nto tell you that..."},
+  {"Він тебе неймовірно\nсильно любить", 3, "He loves you\nso incredibly much"},
+  {"А також дуже сильно\nпишається тобою", 4, "And he is very,\nvery proud of you"},
+  {"Це ваше перше\nРіздво разом", 5, "This is your first\nChristmas together"},
+  {"Тепер я буду\nтвоїм помічником", 6, "From now on I will\nbe your helper"},
+  {"Тож приємно\nпознайомитись!", 7, "So, nice\nto meet you!"},
 };
 // Special days: day, month, text (the 22nd of every month is made in updateTexts)
-struct Special { int day, month; const char* text; };
+struct Special { int day, month; const char *text, *en; };
 const Special SPECIAL[] = {
-  {24, 12, "З Різдвом, Аліско ❤"},
-  {25, 12, "З Різдвом, Аліско ❤"},
-  { 1,  1, "З Новим роком, Аліско ❤"},
-  {13,  1, "З Днем народження, Аліско ❤"},
-  {14,  2, "З Днем закоханих, Аліско ❤"},
-  { 8,  3, "З 8 Березня, Аліско ❤"},
+  {24, 12, "З Різдвом, Аліско ❤", "Merry Christmas, Aliska ❤"},
+  {25, 12, "З Різдвом, Аліско ❤", "Merry Christmas, Aliska ❤"},
+  { 1,  1, "З Новим роком, Аліско ❤", "Happy New Year, Aliska ❤"},
+  {13,  1, "З Днем народження, Аліско ❤", "Happy Birthday, Aliska ❤"},
+  {14,  2, "З Днем закоханих, Аліско ❤", "Happy Valentine's Day ❤"},
+  { 8,  3, "З 8 Березня, Аліско ❤", "Happy Women's Day, Aliska ❤"},
 };
 // Her quick answers (she swipes up): the text on the button, and what Ihor gets in Telegram
-struct Say { const char *text, *message; };
+struct Say { const char *text, *message, *en, *messageEn; };
 const Say SAY[] = {
-  {"Люблю тебе ❤",  "Аліска: Люблю тебе ❤️"},
-  {"Сумую",         "Аліска: Сумую за тобою 🥺"},
-  {"Обійми мене",   "Аліска: Обійми мене 🤗"},
-  {"Подзвони мені", "Аліска: Подзвони мені 📞"},
-  {"Я вже вдома",   "Аліска: Я вже вдома 🏠"},
-  {"Добраніч",      "Аліска: Добраніч 🌙"},
+  {"Люблю тебе",    "Аліска: Люблю тебе ❤️", "I love you", "Aliska: I love you ❤️"},
+  {"Сумую",         "Аліска: Сумую за тобою 🥺", "I miss you", "Aliska: I miss you 🥺"},
+  {"Обійми мене",   "Аліска: Обійми мене 🤗", "Hug me", "Aliska: Hug me 🤗"},
+  {"Подзвони мені", "Аліска: Подзвони мені 📞", "Call me", "Aliska: Call me 📞"},
+  {"Я вже вдома",   "Аліска: Я вже вдома 🏠", "I'm home", "Aliska: I'm home 🏠"},
+  {"Добраніч",      "Аліска: Добраніч 🌙", "Good night", "Aliska: Good night 🌙"},
 };
 // Letters: "Відкрий, коли..." and 4 envelopes. Ihor writes the letters in Telegram: /letters
 const char* const LETTERS[4] = {"сумно", "сумуєш за мною", "не спиться", "злишся на мене"};
+const char* const LETTERS_EN[4] = {"you're sad", "you miss me", "you can't sleep", "you're mad at me"};
 // =============================================
 
 // Kyiv time with automatic summer/winter switch
@@ -60,12 +65,17 @@ Preferences prefs;      // permanent storage (survives power cuts)
 WiFiManager wm;         // the setup portal
 String tzChoice;        // "auto", "kyiv" or "warsaw"
 
+const char tzHtmlEn[] =
+  "<p><b>Time zone:</b></p>"
+  "<input type='radio' name='tz' value='auto' checked> Automatic<br>"
+  "<input type='radio' name='tz' value='kyiv'> Kyiv<br>"
+  "<input type='radio' name='tz' value='warsaw'> Warsaw";
 const char tzHtml[] =
   "<p><b>Часовий пояс:</b></p>"
   "<input type='radio' name='tz' value='auto' checked> Автоматично<br>"
   "<input type='radio' name='tz' value='kyiv'> Київ<br>"
   "<input type='radio' name='tz' value='warsaw'> Варшава";
-WiFiManagerParameter tzParam(tzHtml);
+WiFiManagerParameter tzParam(tzHtml), tzParamEn(tzHtmlEn);
 
 // found by the internet task, applied by loop()
 char tzFound[48];                 // time zone rule for the place where the Wi-Fi is
@@ -225,8 +235,8 @@ void calibrateTouch() {
   tft.setTextDatum(middle_center);
   tft.setTextSize(1);
   tft.setTextColor(TFT_WHITE);
-  tft.drawString("Торкнись центру хрестика", 160, 108);
-  tft.drawString("і тримай, поки він не зникне", 160, 131);
+  tft.drawString(lang("Торкнись центру хрестика", "Touch the middle of the cross"), 160, 108);
+  tft.drawString(lang("і тримай, поки він не зникне", "and hold until it disappears"), 160, 131);
   for (int n = 0; n < N; n++) {
     X[n] = 16 + n % 5 * 72;
     Y[n] = 16 + n / 5 * 69;
@@ -275,6 +285,43 @@ void calibrateTouch() {
   } else touchDone = 1;
 }
 
+// The very first screen: which language? /gift makes the clock ask again
+void askLanguage() {
+  uint16_t dark = tft.color565(24, 4, 18), pink = tft.color565(255, 100, 104), plum = tft.color565(88, 20, 72);
+  tft.fillScreen(dark);
+  tft.setFont(&ukFont);
+  tft.setTextDatum(middle_center);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE);
+  tft.drawString("Обери мову", 160, 28);
+  tft.setTextColor(pink);
+  tft.drawString("Choose your language", 160, 54);
+  tft.setTextColor(TFT_WHITE);
+  tft.fillSmoothRoundRect(20, 82, 280, 62, 20, plum);
+  tft.drawString("Українська", 160, 113);
+  tft.fillSmoothRoundRect(20, 158, 280, 62, 20, plum);
+  tft.drawString("English", 160, 189);
+  uint32_t started = millis();
+  int held = 0, choice = -1;
+  while (millis() - started < 900000) {                          // nobody answers for 15 minutes: Ukrainian, and ask next time
+    int32_t x, y;
+    int now = !readTouch(x, y) ? -1 : y > 74 && y < 150 ? 0 : y >= 152 ? 1 : -1;
+    held = now >= 0 && now == choice ? held + 1 : 0;
+    choice = now;
+    if (held > 4) break;                                         // 5 times the same button: this is a real tap
+    delay(15);
+  }
+  if (held <= 4) return;
+  english = choice == 1;
+  prefs.putInt("lang", choice);
+  tft.fillSmoothRoundRect(20, choice ? 158 : 82, 280, 62, 20, pink);
+  tft.setTextColor(dark);
+  tft.drawString(choice ? "English" : "Українська", 160, choice ? 189 : 113);
+  delay(500);
+  int32_t x, y;
+  while (readTouch(x, y)) delay(20);                             // wait until the finger is up
+}
+
 void showMsg(const char* line1, const char* line2) {
   tft.fillScreen(TFT_BLACK);
   tft.setFont(&ukFont);
@@ -287,7 +334,7 @@ void showMsg(const char* line1, const char* line2) {
 
 // runs when the portal starts: tell her what to do
 void onPortalStart(WiFiManager* m) {
-  showMsg("Під'єднай телефон до Wi-Fi", "LoveClock-Setup");
+  showMsg(lang("Під'єднай телефон до Wi-Fi", "Connect your phone to Wi-Fi"), "LoveClock-Setup");
 }
 
 // runs when she presses Save on the page
@@ -767,7 +814,7 @@ void takePhoto(const String& fileId, const String& caption, const String& group)
   bool sameAlbum = group.length() && group == lastGroup;
   if (!sameAlbum) groupText = caption.length() > 0;
   if (caption.length()) deliver(String(PHOTO_MARK) + String(id) + String(PHOTO_END) + caption);
-  else if (!(sameAlbum && groupText)) deliver(String(PHOTO_MARK) + String(id) + ",1" + String(PHOTO_END) + "Я надіслав тобі фото ❤");
+  else if (!(sameAlbum && groupText)) deliver(String(PHOTO_MARK) + String(id) + ",1" + String(PHOTO_END) + lang("Я надіслав тобі фото ❤", "I sent you a photo ❤"));
   lastGroup = group;
   char reply[120];
   snprintf(reply, sizeof(reply), "📷 Збережено. Фото на годиннику: %d, вільно %d%%", (int)photoCount,
@@ -817,6 +864,7 @@ bool sendMenu() {
     "{\"command\":\"day\",\"description\":\"Показати інший день на 5 хвилин\"},"
     "{\"command\":\"photos\",\"description\":\"Показати всі фото на годиннику\"},"
     "{\"command\":\"remove\",\"description\":\"Видалити фото\"},"
+    "{\"command\":\"design\",\"description\":\"Наступний дизайн сторінок\"},"
     "{\"command\":\"touch\",\"description\":\"Налаштувати дотик (20 хрестиків)\"},"
     "{\"command\":\"intro\",\"description\":\"Показати заставку зараз\"},"
     "{\"command\":\"gift\",\"description\":\"Підготувати як подарунок\"}]}";
@@ -1074,7 +1122,7 @@ void loadDays() {
 
 // is this day in the list at the top of the file?
 const char* builtInDay(int day, int month) {
-  for (const Special& s : SPECIAL) if (s.day == day && s.month == month) return s.text;
+  for (const Special& s : SPECIAL) if (s.day == day && s.month == month) return lang(s.text, s.en);
   return nullptr;
 }
 
@@ -1259,7 +1307,8 @@ void command(const String& c) {
   askedLetter = -1;
   if (c == "/gift") {
     prefs.putBool("intro", true);
-    tgSend("🎁 Готово. Вимкни годинник: заставка зіграє один раз, коли його увімкнуть наступного разу і він знайде Wi-Fi");
+    prefs.remove("lang");                     // she chooses the language herself
+    tgSend("🎁 Готово. Вимкни годинник: коли його увімкнуть наступного разу, він запитає мову, знайде Wi-Fi і один раз покаже заставку");
   } else if (c == "/intro") {
     introNow = true;
     tgSend("🎬 Показую заставку");
@@ -1269,6 +1318,11 @@ void command(const String& c) {
     askLetter(c.substring(8).toInt() - 1);
   } else if (c.startsWith("/remove_letter_")) {
     removeLetter(c.substring(15).toInt() - 1);
+  } else if (c == "/design") {
+    LOOK = LOOK == 0 ? 2 : LOOK == 2 ? 3 : 0;
+    prefs.putInt("look", LOOK);
+    daysChanged = true;                       // draw everything again
+    tgSend(LOOK == 0 ? "🎨 Дизайн E: спокійний" : LOOK == 2 ? "🎨 Дизайн F: кольоровий" : "🎨 Дизайн G: скло");
   } else if (c == "/touch") {
     touchAsk = true;
     tgSend("🎯 На годиннику будуть 20 хрестиків. Візьми щось тонке і не гостре (кришечку від ручки), торкнись центру кожного і тримай, поки він не зникне");
@@ -1310,9 +1364,9 @@ void command(const String& c) {
   } else if (c.startsWith("/remove_")) {
     tgSend(removePhoto(c.substring(8).toInt()) ? "🗑 Видалено" : "Такого фото вже немає");
   } else {
-    static char reply[1200];
+    static char reply[1300];
     snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/reason – маленьке нагадування\n/reasons – які ще чекають\n/letters – листи «Відкрий, коли...»\n/add_special_day – додати особливий день\n/write_text_to_day – змінити текст дня\n/special_days – усі особливі дні\n/gift – підготувати як подарунок\n"
-             "/intro – показати заставку зараз\n/day 13.01 – показати інший день на 5 хвилин\n/meet 02.01 – відлік до зустрічі\n/photos – усі фото, і як їх видалити\n/touch – налаштувати дотик\n\nФото: %d", (int)photoCount);
+             "/intro – показати заставку зараз\n/day 13.01 – показати інший день на 5 хвилин\n/meet 02.01 – відлік до зустрічі\n/photos – усі фото, і як їх видалити\n/design – наступний дизайн\n/touch – налаштувати дотик\n\nФото: %d", (int)photoCount);
     tgSend(reply);
   }
 }
@@ -1419,14 +1473,14 @@ void telegramTask(void*) {
     if (WiFi.status() == WL_CONNECTED) {
       if (tzChoice == "auto" && (int32_t)(millis() - zoneAt) >= 0)
         zoneAt = millis() + (detectTimezone() ? 6 * 3600000UL : 60000UL);   // every 6 hours; after a failure, in 1 min
-      if (readNotify && tgSend("👀 Аліска прочитала твоє повідомлення")) readNotify = false;
-      if (sendHeart && tgSend("Аліска думає про тебе ❤️")) sendHeart = false;
-      if (sendLove && tgSend("Аліска надіслала тобі сердечко ❤️")) sendLove = false;
-      if (reasonRead && tgSend("Аліска прочитала твоє маленьке нагадування ❤️")) reasonRead = false;
+      if (readNotify && tgSend(lang("👀 Аліска прочитала твоє повідомлення", "👀 Aliska has read your message"))) readNotify = false;
+      if (sendHeart && tgSend(lang("Аліска думає про тебе ❤️", "Aliska is thinking of you ❤️"))) sendHeart = false;
+      if (sendLove && tgSend(lang("Аліска надіслала тобі сердечко ❤️", "Aliska sent you a heart ❤️"))) sendLove = false;
+      if (reasonRead && tgSend(lang("Аліска прочитала твоє маленьке нагадування ❤️", "Aliska has read your little reminder ❤️"))) reasonRead = false;
       for (int k = 0; k < 6; k++)
-        if (sayNow & 1 << k && tgSend(SAY[k].message)) sayDone(k);
+        if (sayNow & 1 << k && tgSend(lang(SAY[k].message, SAY[k].messageEn))) sayDone(k);
       for (int k = 0; k < 4; k++)
-        if (letterTell >> k & 1 && tgSend((String("💌 Аліска відкрила лист «Відкрий, коли ") + LETTERS[k] + "»").c_str())) setLetterBit(letterTell, k, false);
+        if (letterTell >> k & 1 && tgSend(((english ? String("💌 Aliska opened your letter: open when ") + LETTERS_EN[k] : String("💌 Аліска відкрила лист «Відкрий, коли ") + LETTERS[k] + "»")).c_str())) setLetterBit(letterTell, k, false);
       if (drawings) sendDrawing();
       if (touchDone) {
         char text[240];
@@ -1637,7 +1691,7 @@ bool updateMinis() {
   for (int m = 0; m < MINIS; m++) {
     bool alive = false;
     for (int k = 0; k < n; k++) if (ids[k] == miniId[m]) alive = true;
-    if (meetDay && miniPlace[m] % 4 == 3) alive = false;         // the bottom places are for the countdown text
+    if ((meetDay || english) && miniPlace[m] % 4 == 3) alive = false;         // the bottom places are for the countdown text
     if (!alive) miniId[m] = -1;
     else taken |= 1 << miniPlace[m];
   }
@@ -1648,7 +1702,7 @@ bool updateMinis() {
     if (shown) continue;
     if (empty < 0) break;                                        // 6 hearts already: the others wait
     int place;
-    do place = random(0, 8); while ((taken >> place & 1) || (meetDay && place % 4 == 3));
+    do place = random(0, 8); while ((taken >> place & 1) || ((meetDay || english) && place % 4 == 3));
     taken |= 1 << place;
     static const int ROW[4] = {64, 108, 152, 215};
     miniId[empty] = ids[k];
@@ -1785,8 +1839,8 @@ long warsawOffset() {
 // the other city: in Lviv she sees Warsaw, in Warsaw she sees Lviv
 void otherCity(const char*& name, char* out, size_t size) {
   long offset = warsawOffset();
-  name = "Варшава";
-  if (clockOffset() == offset) { name = "Львів"; offset += 3600; }
+  name = lang("Варшава", "Warsaw");
+  if (clockOffset() == offset) { name = lang("Львів", "Lviv"); offset += 3600; }
   time_t t = time(nullptr) + offset;
   struct tm c;
   gmtime_r(&t, &c);
@@ -1849,16 +1903,63 @@ void icon(int kind, int x, int y, uint16_t c, uint16_t bg) {
   }
 }
 
+// ----- the look of all pages. The colours of the clock change slowly during the day, and the pages always follow them -----
+uint8_t PAPER[3], CARD[3], INK[3], ROSE[3], PINK[3], ON[3];      // background, tiles, text, the strong colour, behind the icons, text on the strong colour
+const uint8_t SHEET[3] = {255, 240, 232}, SHEET_INK[3] = {74, 20, 58}, SHEET_ROSE[3] = {176, 40, 110};     // a letter is always paper
+const uint8_t ICONS[6][3] = {{255, 140, 50}, {255, 84, 112}, {98, 112, 255}, {240, 170, 40}, {40, 180, 130}, {50, 150, 250}};      // photos, timer, stopwatch, light, city, Wi-Fi
+const uint8_t SAY_C[6][3] = {{255, 84, 112}, {50, 150, 250}, {255, 140, 50}, {40, 180, 130}, {240, 170, 40}, {140, 92, 240}};      // one for every quick answer
+const uint8_t VIOLET[3] = {140, 92, 240};
+void mix(uint8_t* to, const uint8_t* a, const uint8_t* b, float t) { for (int k = 0; k < 3; k++) to[k] = a[k] + (b[k] - a[k]) * t; }
+void takeColours() {
+  if (LOOK == 1) {
+    const uint8_t white[3] = {255, 255, 255}, black[3] = {0, 0, 0};
+    memcpy(PAPER, bgC, 3); memcpy(CARD, white, 3); memcpy(ON, white, 3);
+    mix(INK, botC, black, 0.55f); mix(ROSE, botC, white, 0.08f); mix(PINK, white, topC, 0.38f);
+    return;
+  }
+  const uint8_t white[3] = {255, 255, 255};
+  memcpy(PAPER, bgC, 3);
+  memcpy(INK, white, 3);
+  mix(CARD, bgC, cardC, 0.75f);
+  mix(ROSE, topC, white, 0.12f);
+  mix(PINK, cardC, topC, 0.28f);
+  memcpy(ON, bgC, 3);
+}
+
+// tiny pictures for the quick answers, in the order of SAY
+void sayIcon(int kind, int x, int y, uint16_t c, uint16_t bg) {
+  switch (kind) {
+    case 0: flatHeart(strip, x, y - 1, 6, c); break;
+    case 1: strip.fillSmoothCircle(x, y + 2, 5, c); strip.fillTriangle(x - 4, y, x + 4, y, x, y - 8, c); break;               // a tear
+    case 2: flatHeart(strip, x - 3, y - 3, 4, c); flatHeart(strip, x + 4, y + 2, 4, c); break;                              // two hearts
+    case 3: strip.fillSmoothRoundRect(x - 5, y - 8, 11, 17, 3, c); strip.fillRect(x - 3, y - 5, 7, 10, bg); break;          // a phone
+    case 4: strip.fillTriangle(x - 8, y, x + 8, y, x, y - 8, c); strip.fillRect(x - 5, y, 11, 7, c); strip.fillRect(x - 1, y + 2, 3, 5, bg); break;     // a house
+    case 5: strip.fillSmoothCircle(x, y, 7, c); strip.fillSmoothCircle(x + 4, y - 3, 6, bg); break;                          // the moon
+  }
+}
+
 void label(const char* text, int x, int y, uint16_t c) {
   strip.setTextColor(c);
   strip.drawString(text, x, y);
 }
 
-// strong = the main button of the page. A button gets lighter while the finger is on it
+// a white (or, on = true, a pink) card. It gets darker while the finger is on it. Returns its colour, or -1 if it is not in this strip
+int32_t card(int x, int y, int w, int h, bool on, int oy) {
+  if (y + oy > STRIP_H || y + h + oy < 0) return -1;
+  uint16_t c = blend(on ? ROSE : CARD, INK, fingerDown && inside(x, y, w, h) ? 0.18f : 0);
+  strip.fillSmoothRoundRect(x, y + oy, w, h, 15, LOOK == 3 && !on ? rgb(ROSE) : c);
+  if (LOOK == 3 && !on) strip.fillSmoothRoundRect(x + 1, y + 1 + oy, w - 2, h - 2, 14, c = blend(PAPER, ROSE, fingerDown && inside(x, y, w, h) ? 0.3f : 0.06f));
+  return c;
+}
+// a big plate behind the numbers
+void plate(int x, int y, int w, int h, int r, int oy) {
+  if (y + oy > STRIP_H || y + h + oy < 0) return;
+  strip.fillSmoothRoundRect(x, y + oy, w, h, r, rgb(LOOK == 3 ? ROSE : CARD));
+  if (LOOK == 3) strip.fillSmoothRoundRect(x + 1, y + 1 + oy, w - 2, h - 2, r - 1, blend(PAPER, ROSE, 0.06f));
+}
+// strong = the main button of the page
 void button(const char* text, int x, int y, int w, int h, bool strong, int oy) {
-  bool press = fingerDown && inside(x, y, w, h);
-  strip.fillSmoothRoundRect(x, y + oy, w, h, 16, blend(strong ? topC : btnC, WHITE_C, press ? 0.35f : 0));
-  label(text, x + w / 2, y + h / 2 + oy, strong ? rgb(bgC) : TFT_WHITE);
+  if (card(x, y, w, h, strong, oy) >= 0) label(text, x + w / 2, y + h / 2 + oy, rgb(strong ? ON : INK));
 }
 
 // big digits, each in its own place, so that they don't jump from side to side
@@ -1868,7 +1969,7 @@ void bigDigits(const char* text, int cx, int y, int digit, int colon) {
   float x = cx - width / 2;
   strip.setFont(&fonts::Orbitron_Light_32);
   strip.setTextSize(1);
-  strip.setTextColor(TFT_WHITE);
+  strip.setTextColor(rgb(INK));
   for (const char* p = text; *p; p++) {
     float w = *p == ':' || *p == '.' ? colon : digit;
     char one[2] = {*p, 0};
@@ -1881,52 +1982,65 @@ void bigDigits(const char* text, int cx, int y, int digit, int colon) {
 
 // oy = where the top of the settings is, seen from this strip
 void drawSettings(int oy) {
-  uint16_t bg = rgb(bgC), card = rgb(cardC), white = TFT_WHITE, soft = blend(topC, WHITE_C, 0.3f);
+  takeColours();
+  uint16_t bg = rgb(PAPER), ink = rgb(INK), rose = rgb(ROSE), pink = rgb(PINK), on_ = rgb(ON);
   char t[80];
   strip.fillRect(0, oy, 320, 240, bg);
   strip.setFont(&ukFont);
   strip.setTextSize(1);
   strip.setTextDatum(middle_center);
+  auto cross = [&](int y) {
+    strip.drawWideLine(293, y - 5 + oy, 304, y + 6 + oy, 1.2f, rose);
+    strip.drawWideLine(304, y - 5 + oy, 293, y + 6 + oy, 1.2f, rose);
+  };
+  auto back = [&](const char* title, int x) {
+    strip.drawWideLine(16, 20 + oy, 9, 27 + oy, 1.4f, rose);
+    strip.drawWideLine(9, 27 + oy, 16, 34 + oy, 1.4f, rose);
+    label(lang("Назад", "Back"), 51, 27 + oy, rose);
+    label(title, x, 27 + oy, ink);
+  };
 
   if (setPage == P_SAY) {                                        // quick answers
-    strip.fillSmoothRoundRect(136, 3 + oy, 48, 4, 2, soft);      // pull down here to close
-    label("Сказати Ігорю", 160, 22 + oy, white);
-    strip.drawWideLine(293, 16 + oy, 304, 27 + oy, 1.2f, soft);  // the x
-    strip.drawWideLine(304, 16 + oy, 293, 27 + oy, 1.2f, soft);
-    auto tile = [&](const char* text, int x, int y, int w, int h, bool on) {
-      if (y + oy > STRIP_H || y + h + oy < 0) return;            // not in this strip
-      uint16_t back = blend(on ? topC : cardC, WHITE_C, fingerDown && inside(x, y, w, h) ? 0.25f : 0);
-      strip.fillSmoothRoundRect(x, y + oy, w, h, 16, back);
-      label(text, x + w / 2, y + h / 2 + oy, on ? bg : white);
-    };
-    for (int k = 0; k < 6; k++) tile(SAY[k].text, 6 + k % 2 * 157, 40 + k / 2 * 49, 151, 44, k == sayLit);
+    label(lang("Сказати Ігорю", "Tell Ihor"), 160, 18 + oy, ink);
+    cross(17);
+    for (int k = 0; k < 6; k++) {
+      int x = k % 2 ? 154 : 6, w = k % 2 ? 160 : 142, y = 36 + k / 2 * 49;
+      bool on = k == sayLit;
+      if (card(x, y, w, 44, on, oy) < 0) continue;               // not in this strip
+      uint16_t back = LOOK == 2 ? rgb(SAY_C[k]) : pink;
+      strip.fillSmoothRoundRect(x + 6, y + 8 + oy, 28, 28, 9, back);
+      sayIcon(k, x + 20, y + 22 + oy, LOOK == 2 ? TFT_WHITE : rose, back);
+      strip.setFont(&smallFont);
+      label(lang(SAY[k].text, SAY[k].en), x + 35 + (w - 37) / 2, y + 22 + oy, on ? on_ : ink);
+      strip.setFont(&ukFont);
+    }
     bool two = letterHas;                                        // is there a letter? Then two buttons
-    tile("", 6, 189, two ? 151 : 308, 45, false);
-    icon(6, two ? 34 : 100, 211 + oy, rgb(topC), card);
-    label(two ? "Малюнок" : "Намалювати", two ? 95 : 172, 211 + oy, white);
-    if (two) {
-      tile("", 163, 189, 151, 45, false);
-      icon(7, 204, 211 + oy, rgb(topC), rgb(cardC));
-      label("Листи", 254, 211 + oy, white);
+    if (card(6, 185, two ? 151 : 308, 49, true, oy) >= 0) {
+      uint16_t left = LOOK == 2 ? rgb(SAY_C[0]) : rose, right = LOOK == 2 ? rgb(VIOLET) : rose, txt = LOOK == 2 ? TFT_WHITE : on_;
+      if (LOOK == 2) strip.fillSmoothRoundRect(6, 185 + oy, two ? 151 : 308, 49, 15, left);
+      icon(6, two ? 34 : english ? 86 : 100, 209 + oy, txt, left);
+      label(two ? lang("Малюнок", "Drawing") : lang("Намалювати", "Draw something"), two ? 95 : english ? 180 : 176, 209 + oy, txt);
+      if (two) {
+        card(163, 185, 151, 49, true, oy);
+        if (LOOK == 2) strip.fillSmoothRoundRect(163, 185 + oy, 151, 49, 15, right);
+        icon(7, 200, 209 + oy, txt, right);
+        label(lang("Листи", "Letters"), 253, 209 + oy, txt);
+      }
     }
     return;
   }
-  const uint8_t PAPER[3] = {255, 240, 232}, INK[3] = {74, 20, 58};
   if (setPage == P_LETTERS) {                                    // 4 envelopes
-    strip.fillSmoothRoundRect(136, 3 + oy, 48, 4, 2, soft);
-    strip.drawWideLine(16, 20 + oy, 9, 27 + oy, 1.4f, soft);     // back
-    strip.drawWideLine(9, 27 + oy, 16, 34 + oy, 1.4f, soft);
-    label("Назад", 51, 27 + oy, soft);
-    label("Відкрий, коли...", 190, 27 + oy, white);
+    back(lang("Відкрий, коли...", "Open when..."), 190);
     for (int k = 0; k < 4; k++) {
       int x = 6 + k % 2 * 157, y = 48 + k / 2 * 94, cx = x + 75, cy = y + 35 + oy;
       if (y + oy > STRIP_H || y + 88 + oy < 0) continue;         // not in this strip
+      const char* name = english ? LETTERS_EN[k] : LETTERS[k];
       bool has = letterHas >> k & 1, seen = letterSeen >> k & 1;
-      uint16_t back = has ? blend(cardC, WHITE_C, fingerDown && inside(x, y, 151, 88) ? 0.25f : 0) : blend(bgC, cardC, 0.45f);
-      uint16_t paper = has ? rgb(PAPER) : blend(bgC, PAPER, 0.35f), line = has ? blend(PAPER, INK, 0.3f) : back;
-      strip.fillSmoothRoundRect(x, y + oy, 151, 88, 16, back);
+      if (has) card(x, y, 151, 88, false, oy);
+      else strip.fillSmoothRoundRect(x, y + oy, 151, 88, 15, blend(PAPER, CARD, 0.45f));
+      uint16_t paper = has ? rgb(LOOK == 1 ? PINK : SHEET) : blend(PAPER, SHEET, LOOK == 1 ? 0.6f : 0.25f), line = has ? blend(SHEET, SHEET_ROSE, 0.55f) : blend(PAPER, SHEET, 0.1f);
       if (has && seen) {                                         // opened: the flap is up, a sheet looks out
-        strip.fillTriangle(cx - 24, cy - 10, cx + 24, cy - 10, cx, cy - 27, blend(PAPER, INK, 0.25f));
+        strip.fillTriangle(cx - 24, cy - 10, cx + 24, cy - 10, cx, cy - 27, blend(SHEET, SHEET_ROSE, 0.35f));
         strip.fillSmoothRoundRect(cx - 18, cy - 20, 36, 26, 2, TFT_WHITE);
         flatHeart(strip, cx, cy - 13, 4, rgb(MINI_C));
       }
@@ -1934,108 +2048,107 @@ void drawSettings(int oy) {
       strip.drawWideLine(cx - 22, cy - 9, cx, cy + 6, 0.9f, line);
       strip.drawWideLine(cx + 22, cy - 9, cx, cy + 6, 0.9f, line);
       if (has && !seen) strip.fillSmoothCircle(cx, cy + 5, 5, rgb(MINI_C));          // the seal
-      if (strip.textWidth(LETTERS[k]) > 136) strip.setFont(&smallFont);
-      label(LETTERS[k], cx, y + 70 + oy, has ? white : blend(bgC, WHITE_C, 0.4f));
+      if (strip.textWidth(name) > 136) strip.setFont(&smallFont);
+      label(name, cx, y + 70 + oy, has ? ink : blend(PAPER, INK, 0.4f));
       strip.setFont(&ukFont);
     }
     return;
   }
   if (setPage == P_LETTER) {                                     // a sheet of paper
-    strip.fillSmoothRoundRect(6, 6 + oy, 308, 180, 12, rgb(PAPER));
+    strip.fillSmoothRoundRect(6, 6 + oy, 308, 180, 12, LOOK == 1 ? rgb(CARD) : rgb(SHEET));
     strip.setFont(&smallFont);
-    snprintf(t, sizeof(t), "Відкрий, коли %s", LETTERS[letterOpen]);
-    label(t, 160, 21 + oy, blend(PAPER, INK, 0.5f));
+    snprintf(t, sizeof(t), lang("Відкрий, коли %s", "Open when %s"), english ? LETTERS_EN[letterOpen] : LETTERS[letterOpen]);
+    label(t, 160, 21 + oy, rgb(SHEET_ROSE));
     strip.setFont(&ukFont);
     strip.setTextDatum(middle_left);
-    for (int k = 0; k < letterLines; k++) label(letterLine[k].c_str(), 22, 45 + (6 - letterLines) * 12 + k * 24 + oy, rgb(INK));
+    for (int k = 0; k < letterLines; k++) label(letterLine[k].c_str(), 22, 45 + (6 - letterLines) * 12 + k * 24 + oy, rgb(SHEET_INK));
     strip.setTextDatum(middle_center);
-    button(letterNext < (int)letterText.length() ? "Далі" : "Закрити", 6, 192, 308, 42, true, oy);
+    button(letterNext < (int)letterText.length() ? lang("Далі", "Next") : lang("Закрити", "Close"), 6, 192, 308, 42, true, oy);
     return;
   }
   if (setPage == P_TILES) {
-    label("Налаштування", 160, 15 + oy, white);
-    strip.drawWideLine(293, 9 + oy, 304, 20 + oy, 1.2f, soft);   // the x
-    strip.drawWideLine(304, 9 + oy, 293, 20 + oy, 1.2f, soft);
+    label(lang("Налаштування", "Settings"), 160, 16 + oy, ink);
+    cross(15);
+    strip.setFont(&smallFont);
+    if (oy > -40) strip.fillSmoothRoundRect(6, 4 + oy, 46, 24, 12, pink);            // the language: a tap changes it
+    label(english ? "EN" : "УКР", 29, 16 + oy, rose);
     const char* city;
     char cityTime[8];
     otherCity(city, cityTime, sizeof(cityTime));
-    const char* names[6] = {"Фото", "Таймер", "Секундомір", "Яскравість", city, "Wi-Fi"};
+    const char* names[6] = {lang("Фото", "Photos"), lang("Таймер", "Timer"), lang("Секундомір", "Stopwatch"), lang("Яскравість", "Brightness"), city, "Wi-Fi"};
     for (int k = 0; k < 6; k++) {
-      int x = 6 + k % 3 * 104, y = 32 + k / 3 * 98;
-      if (y + oy > STRIP_H || y + 90 + oy < 0) continue;         // not in this strip
-      bool on = (k == 1 && timerRun) || (k == 2 && watchRun);    // working right now
-      bool press = fingerDown && inside(x, y, 100, 90);
-      uint16_t back = blend(on ? topC : cardC, WHITE_C, press ? 0.25f : 0);
-      strip.fillSmoothRoundRect(x, y + oy, 100, 90, 16, back);
-      icon(k, x + 50, y + 24 + oy, on ? bg : soft, back);
-      strip.setFont(&smallFont);
-      label(names[k], x + 50, y + 54 + oy, on ? bg : white);
-      strip.setFont(&ukFont);
-      if (k == 0) snprintf(t, sizeof(t), photoCount ? "%d" : "ще немає", (int)photoCount);
+      int x = 6 + k % 3 * 104, y = 32 + k / 3 * 103;
+      if (y + oy > STRIP_H || y + 103 + oy < 0) continue;        // not in this strip
+      bool on = (k == 1 && timerRun) || (k == 2 && watchRun);    // working right now: a ring around the icon
+      uint16_t back = blend(ICONS[k], PAPER, fingerDown && inside(x, y, 100, 100) ? 0.35f : 0);
+      if (on) { strip.fillSmoothRoundRect(x + 18, y - 3 + oy, 64, 62, 20, ink); strip.fillSmoothRoundRect(x + 20, y - 1 + oy, 60, 58, 18, bg); }
+      strip.fillSmoothRoundRect(x + 22, y + 1 + oy, 56, 54, 17, LOOK == 3 ? rose : back);
+      if (LOOK == 3) strip.fillSmoothRoundRect(x + 23, y + 2 + oy, 54, 52, 16, back = blend(PAPER, ICONS[k], 0.25f));
+      icon(k, x + 50, y + 28 + oy, TFT_WHITE, back);
+      label(names[k], x + 50, y + 68 + oy, ink);
+      if (k == 0) snprintf(t, sizeof(t), photoCount ? "%d" : lang("ще немає", "none yet"), (int)photoCount);
       if (k == 1) minSec(timerNow() + 999, t, sizeof(t));
       if (k == 2) minSec(watchNow(), t, sizeof(t));
-      if (k == 3) { if (lightUser) snprintf(t, sizeof(t), "%d%%", lightUser * 100 / 255); else snprintf(t, sizeof(t), "Авто"); }
+      if (k == 3) { if (lightUser) snprintf(t, sizeof(t), "%d%%", lightUser * 100 / 255); else snprintf(t, sizeof(t), "%s", lang("Авто", "Auto")); }
       if (k == 4) snprintf(t, sizeof(t), "%s", cityTime);
-      if (k == 5) snprintf(t, sizeof(t), "%s", WiFi.status() == WL_CONNECTED ? "Є зв'язок" : "Немає");
-      label(t, x + 50, y + 75 + oy, on ? bg : soft);
+      if (k == 5) snprintf(t, sizeof(t), "%s", WiFi.status() == WL_CONNECTED ? lang("Є зв'язок", "Online") : lang("Немає", "Offline"));
+      label(t, x + 50, y + 87 + oy, rose);
     }
-  } else {
-    if (!alertOn) {
-      strip.drawWideLine(16, 20 + oy, 9, 27 + oy, 1.4f, soft);     // back
-      strip.drawWideLine(9, 27 + oy, 16, 34 + oy, 1.4f, soft);
-      label("Назад", 51, 27 + oy, soft);
-    }
-    const char* titles[] = {"", "Таймер", "Секундомір", "Яскравість", "Wi-Fi"};
-    label(alertOn ? "Час вийшов!" : titles[setPage], 170, 27 + oy, white);
+    strip.setFont(&ukFont);
+    return;
   }
+
+  const char* titles[] = {"", lang("Таймер", "Timer"), lang("Секундомір", "Stopwatch"), lang("Яскравість", "Brightness"), "Wi-Fi"};
+  if (alertOn) label(lang("Час вийшов!", "Time's up!"), 160, 27 + oy, ink);
+  else back(titles[setPage], 170);
+  if (setPage != P_LIGHT) plate(6, 48, 308, 112, 15, oy);
 
   if (setPage == P_TIMER) {
     unsigned sec = (timerNow() + 999) / 1000;
     snprintf(t, sizeof(t), "%02u:%02u:%02u", sec / 3600, sec / 60 % 60, sec % 60);
-    if (!alertOn) {                                              // the part that + and - change
-      strip.fillSmoothRoundRect(70 + timerUnit * 64, 74 + oy, 52, 58, 14, card);
-      const char* units[] = {"год", "хв", "сек"};
-      label(units[timerUnit], 96 + timerUnit * 64, 146 + oy, soft);
+    if (!alertOn) {
+      strip.fillSmoothRoundRect(68 + timerUnit * 64, 62 + oy, 56, 86, 12, pink);     // the part that + and - change
+      const char* units[] = {lang("год", "h"), lang("хв", "min"), lang("сек", "sec")};
+      for (int k = 0; k < 3; k++) label(units[k], 96 + k * 64, 133 + oy, rose);
     }
-    bigDigits(t, 160, 103 + oy, 26, 12);
-    if (alertOn) button("Добре", 10, 168, 300, 56, true, oy);
+    bigDigits(t, 160, 97 + oy, 26, 12);
+    if (alertOn) button(lang("Добре", "OK"), 6, 168, 308, 62, true, oy);
     else {
-      button("", 8, 74, 56, 58, false, oy);
-      button("", 256, 74, 56, 58, false, oy);
-      strip.drawWideLine(27, 103 + oy, 45, 103 + oy, 1.6f, white);     // -
-      strip.drawWideLine(275, 103 + oy, 293, 103 + oy, 1.6f, white);   // +
-      strip.drawWideLine(284, 94 + oy, 284, 112 + oy, 1.6f, white);
-      button(timerRun ? "Пауза" : "Старт", 10, 168, 145, 56, true, oy);
-      button("Скинути", 165, 168, 145, 56, false, oy);
+      strip.fillSmoothRoundRect(14, 76 + oy, 42, 42, 13, fingerDown && inside(6, 48, 62, 112) ? blend(PINK, ROSE, 0.4f) : pink);
+      strip.fillSmoothRoundRect(264, 76 + oy, 42, 42, 13, fingerDown && inside(252, 48, 62, 112) ? blend(PINK, ROSE, 0.4f) : pink);
+      strip.drawWideLine(27, 97 + oy, 43, 97 + oy, 1.6f, rose);        // -
+      strip.drawWideLine(277, 97 + oy, 293, 97 + oy, 1.6f, rose);      // +
+      strip.drawWideLine(285, 89 + oy, 285, 105 + oy, 1.6f, rose);
+      button(timerRun ? lang("Пауза", "Pause") : lang("Старт", "Start"), 6, 168, 151, 62, true, oy);
+      button(lang("Скинути", "Reset"), 163, 168, 151, 62, false, oy);
     }
   }
   if (setPage == P_WATCH) {
     uint32_t ms = watchNow();
     snprintf(t, sizeof(t), "%02u:%02u:%02u.%u", (unsigned)(ms / 3600000), (unsigned)(ms / 60000 % 60),
              (unsigned)(ms / 1000 % 60), (unsigned)(ms / 100 % 10));
-    bigDigits(t, 160, 103 + oy, 29, 13);
-    button(watchRun ? "Стоп" : "Старт", 10, 168, 145, 56, true, oy);
-    button("Скинути", 165, 168, 145, 56, false, oy);
+    bigDigits(t, 160, 104 + oy, 29, 13);
+    button(watchRun ? lang("Стоп", "Stop") : lang("Старт", "Start"), 6, 168, 151, 62, true, oy);
+    button(lang("Скинути", "Reset"), 163, 168, 151, 62, false, oy);
   }
   if (setPage == P_LIGHT) {
     int w = 60 + (dayLight - 20) * 228 / 235;
-    strip.fillSmoothRoundRect(16, 64 + oy, 288, 62, 18, card);
-    strip.fillSmoothRoundRect(16, 64 + oy, w < 60 ? 60 : w, 62, 18, rgb(topC));
-    icon(3, 44, 95 + oy, bg, rgb(topC));
+    plate(16, 64, 288, 62, 18, oy);
+    strip.fillSmoothRoundRect(16, 64 + oy, w < 60 ? 60 : w, 62, 18, rose);
+    icon(3, 44, 95 + oy, on_, rose);
     snprintf(t, sizeof(t), "%d%%", dayLight * 100 / 255);
-    label(t, 160, 146 + oy, white);
-    button("Авто: вночі темніше", 10, 168, 300, 56, lightUser == 0, oy);
+    label(t, 160, 146 + oy, ink);
+    button(lang("Авто: вночі темніше", "Auto: darker at night"), 6, 168, 308, 62, lightUser == 0, oy);
   }
   if (setPage == P_WIFI) {
     bool online = WiFi.status() == WL_CONNECTED;
-    snprintf(t, sizeof(t), "%s", online ? WiFi.SSID().c_str() : "Немає зв'язку");
-    label(t, 160, 78 + oy, white);
+    snprintf(t, sizeof(t), "%s", online ? WiFi.SSID().c_str() : lang("Немає зв'язку", "No connection"));
+    label(t, 160, 76 + oy, ink);
     int power = WiFi.RSSI();
-    label(!online ? "Пробую ще раз..." : power > -60 ? "Сильний сигнал" : power > -75 ? "Добрий сигнал" : "Слабкий сигнал", 160, 104 + oy, soft);
-    label(wifiSure ? "Я перезапущусь, візьми телефон" : "", 160, 142 + oy, white);
-    button(wifiSure ? "Так, змінити" : "Змінити Wi-Fi", 10, 168, 300, 56, wifiSure, oy);
+    label(!online ? lang("Пробую ще раз...", "Trying again...") : power > -60 ? lang("Сильний сигнал", "Strong signal") : power > -75 ? lang("Добрий сигнал", "Good signal") : lang("Слабкий сигнал", "Weak signal"), 160, 102 + oy, rose);
+    label(wifiSure ? lang("Я перезапущусь, візьми телефон", "I'll restart, take your phone") : "", 160, 136 + oy, ink);
+    button(wifiSure ? lang("Так, змінити", "Yes, change it") : lang("Змінити Wi-Fi", "Change Wi-Fi"), 6, 168, 308, 62, wifiSure, oy);
   }
-  strip.fillSmoothRoundRect(136, 232 + oy, 48, 4, 2, soft);      // pull here to close
 }
 
 bool meetToday = false;           // today is the day of the meeting
@@ -2111,7 +2224,7 @@ void drawStrip(int top) {
       strip.setFont(&ukFont);
       strip.setTextColor(txt);
       strip.setTextDatum(middle_left);
-      strip.drawString("Від Ігоря", 26, 72 - top);
+      strip.drawString(lang("Від Ігоря", "From Ihor"), 26, 72 - top);
       for (int k = 0; k < pageLines; k++)
         strip.drawString(pageLine[k].c_str(), 26, 97 + (4 - pageLines) * 12 + k * 24 - top);
       strip.setTextDatum(middle_right);
@@ -2120,17 +2233,17 @@ void drawStrip(int top) {
       if (pageNext < pageLen || pagePhoto >= 0 || hasNext) {      // one wide button
         strip.fillSmoothRoundRect(24, 186 - top, 272, 38, 16, blend(cardC, btnC, b));
         strip.setTextColor(blend(btnC, WHITE_C, b));
-        strip.drawString(pageNext < pageLen ? "Далі" : pagePhoto >= 0 ? "Подивитись фото" : "Далі", 160, 205 - top);
+        strip.drawString(pageNext < pageLen ? lang("Далі", "Next") : pagePhoto >= 0 ? lang("Подивитись фото", "See the photo") : lang("Далі", "Next"), 160, 205 - top);
       } else {                                                    // the last page: Close and a heart for Ihor
         strip.fillSmoothRoundRect(24, 186 - top, 130, 38, 16, blend(cardC, btnC, b));
         strip.fillSmoothRoundRect(166, 186 - top, 130, 38, 16, blend(cardC, loveSent ? cardC : topC, b));
         uint16_t c = blend(btnC, WHITE_C, b);
         strip.setTextColor(c);
-        strip.drawString("Закрити", 101, 205 - top);
-        strip.drawWideLine(42, 200 - top, 52, 210 - top, 1, c);   // the x next to "Закрити"
+        strip.drawString(lang("Закрити", "Close"), 101, 205 - top);
+        strip.drawWideLine(42, 200 - top, 52, 210 - top, 1, c);   // the x next to lang("Закрити", "Close")
         strip.drawWideLine(52, 200 - top, 42, 210 - top, 1, c);
         strip.setTextColor(blend(cardC, loveSent ? WHITE_C : bgC, b));
-        strip.drawString(loveSent ? "Надіслано ❤" : "Надіслати ❤", 231, 205 - top);
+        strip.drawString(loveSent ? lang("Надіслано ❤", "Sent ❤") : lang("Надіслати ❤", "Send ❤"), 231, 205 - top);
       }
     }
   }
@@ -2168,6 +2281,7 @@ void drawHeartOnly() {
 
 // Ukrainian endings: 1 день, 2 дні, 5 днів, 11 днів, 21 день
 const char* plural(long n, const char* one, const char* few, const char* many) {
+  if (english) return n == 1 ? one : many;
   if (n % 10 == 1 && n % 100 != 11) return one;
   if (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14)) return few;
   return many;
@@ -2186,15 +2300,16 @@ bool specialText(struct tm& now, char* out, size_t size) {
   if (mine == 1) { snprintf(out, size, "%s", text); return true; }
   int months = (now.tm_year + 1900 - 2026) * 12 + month - 8;     // since 22 August 2026
   if (day != 22 || months <= 0) return false;
-  if (months % 12 == 0) snprintf(out, size, "%d %s разом ❤", months / 12, plural(months / 12, "рік", "роки", "років"));
-  else snprintf(out, size, "%d %s разом ❤", months, plural(months, "місяць", "місяці", "місяців"));
+  if (months % 12 == 0) snprintf(out, size, lang("%d %s разом ❤", "%d %s together ❤"), months / 12, plural(months / 12, lang("рік", "year"), lang("роки", "years"), lang("років", "years")));
+  else snprintf(out, size, lang("%d %s разом ❤", "%d %s together ❤"), months, plural(months, lang("місяць", "month"), lang("місяці", "months"), lang("місяців", "months")));
   return true;
 }
 
 void updateTexts(struct tm& now) {
   strftime(timeStr, sizeof(timeStr), "%H:%M", &now);
   static const char* const WEEK[] = {"Нд", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"};
-  snprintf(dateStr, sizeof(dateStr), "%s, %02d.%02d.%d", WEEK[now.tm_wday], now.tm_mday, now.tm_mon + 1, now.tm_year + 1900);
+  static const char* const WEEK_EN[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  snprintf(dateStr, sizeof(dateStr), "%s, %02d.%02d.%d", english ? WEEK_EN[now.tm_wday] : WEEK[now.tm_wday], now.tm_mday, now.tm_mon + 1, now.tm_year + 1900);
 
   time_t nowSec = time(nullptr) + testShift;
   struct tm start = { };
@@ -2205,7 +2320,7 @@ void updateTexts(struct tm& now) {
   long ddate  = mktime(&start);
   long passedDays = (nowSec - ddate) / 3600 / 24;
   daysTogether = passedDays;
-  snprintf(daysStr, sizeof(daysStr), "%ld %s разом", passedDays, plural(passedDays, "день", "дні", "днів"));
+  snprintf(daysStr, sizeof(daysStr), lang("%ld %s разом", "%ld %s together"), passedDays, plural(passedDays, lang("день", "day"), lang("дні", "days"), lang("днів", "days")));
   specialToday = specialText(now, dateStr, sizeof(dateStr));     // on a special day it replaces the date
 
   meetStr[0] = 0;
@@ -2213,9 +2328,9 @@ void updateTexts(struct tm& now) {
   int today = (now.tm_year + 1900) * 10000 + (now.tm_mon + 1) * 100 + now.tm_mday;        // 20261224
   if (meetDay && today <= meetYear * 10000 + meetMonth * 100 + meetDay) {                 // not over yet
     long n = daysUntil(meetDay, meetMonth);
-    if (n == 0) { snprintf(meetStr, sizeof(meetStr), "Сьогодні зустріч ❤"); specialToday = meetToday = true; }
-    else if (n == 1) snprintf(meetStr, sizeof(meetStr), "Завтра зустріч ❤");
-    else snprintf(meetStr, sizeof(meetStr), "%ld %s до зустрічі ❤", n, plural(n, "день", "дні", "днів"));
+    if (n == 0) { snprintf(meetStr, sizeof(meetStr), lang("Сьогодні зустріч ❤", "We meet today ❤")); specialToday = meetToday = true; }
+    else if (n == 1) snprintf(meetStr, sizeof(meetStr), lang("Завтра зустріч ❤", "We meet tomorrow ❤"));
+    else snprintf(meetStr, sizeof(meetStr), lang("%ld %s до зустрічі ❤", "%ld %s until we meet ❤"), n, plural(n, lang("день", "day"), lang("дні", "days"), lang("днів", "days")));
   }
 }
 
@@ -2267,7 +2382,7 @@ void playIntro(struct tm& now) {
   delay(1200);
   for (const Intro& page : INTRO) {
     char line1[80];
-    snprintf(line1, sizeof(line1), "%s", page.text);
+    snprintf(line1, sizeof(line1), "%s", lang(page.text, page.en));
     char* line2 = strchr(line1, '\n');                           // cut the text at \n
     if (line2) *line2++ = 0;
     else line2 = line1 + strlen(line1);
@@ -2661,7 +2776,7 @@ void drawSharp(int id, int k, int n) {
   if (!ok) {
     tft.setFont(&ukFont); tft.setTextSize(1); tft.setTextDatum(middle_center);
     tft.setTextColor(TFT_WHITE);
-    tft.drawString("Це фото не відкривається", 160, 120);
+    tft.drawString(lang("Це фото не відкривається", "This photo doesn't open"), 160, 120);
     tft.setFont(&fonts::Font0);
   }
 }
@@ -2776,7 +2891,7 @@ void drawReason(int top) {
   strip.setFont(&ukFont);
   strip.setTextSize(1);
   strip.setTextDatum(middle_center);
-  label("Маленьке нагадування", 150, 22 - top, blend(topC, WHITE_C, 0.3f));
+  label(lang("Маленьке нагадування", "A little reminder"), 150, 22 - top, blend(topC, WHITE_C, 0.3f));
   int step = reasonLines > 6 ? 21 : 26;
   for (int k = 0; k < reasonLines; k++)
     label(reasonLine[k].c_str(), 160, 135 + (2 * k - reasonLines + 1) * step / 2 - top, TFT_WHITE);
@@ -2801,7 +2916,7 @@ void drawReason(int top) {
     foil.setFont(&ukFont);
     foil.setTextDatum(middle_center);
     foil.setTextColor(rgb(bgC));
-    foil.drawString("Зітри пальцем", 160, 176 - top);
+    foil.drawString(lang("Зітри пальцем", "Scratch here"), 160, 176 - top);
     for (int y = 0; y < STRIP_H; y++) {
       int j = (top + y - FY) >> 1;
       if (top + y < FY || j >= FH) continue;
@@ -3380,7 +3495,7 @@ void showSheet() {                                               // everything a
   clipAll();
   drawDots();
   showPage();
-  if (sketchEmpty && pageZoom <= 1) sketchText("Намалюй щось для Ігоря", 81);
+  if (sketchEmpty && pageZoom <= 1) sketchText(lang("Намалюй щось для Ігоря", "Draw something for Ihor"), 81);
 }
 
 void stepBack() {
@@ -3566,7 +3681,7 @@ void sketchTap(int x) {                                          // the buttons 
   else if (x < 218) { stepBack(); picking = false; }
   else if (x < 255) {                                            // the magnifier
     if (pageZoom > 1) { setZoom(1, 0, 0); showSheet(); }
-    else if (!picking) { zoomPick = true; sketchText("Торкнись місця, яке збільшити", 0); }
+    else if (!picking) { zoomPick = true; sketchText(lang("Торкнись місця, яке збільшити", "Tap the place to zoom in"), 0); }
   }
   else if (!sketchEmpty) {                                       // send
     int k = 0;
@@ -3579,7 +3694,7 @@ void sketchTap(int x) {                                          // the buttons 
       portENTER_CRITICAL(&photoLock);
       drawings = drawings | 1 << k;                              // the Telegram task sends it
       portEXIT_CRITICAL(&photoLock);
-      showNote(WiFi.status() == WL_CONNECTED ? "Малюнок летить до Ігоря ❤" : "Надішлю, коли буде Wi-Fi ❤");
+      showNote(WiFi.status() == WL_CONNECTED ? lang("Малюнок летить до Ігоря ❤", "Your drawing is flying to Ihor ❤") : lang("Надішлю, коли буде Wi-Fi ❤", "I'll send it when there is Wi-Fi ❤"));
       closeSketch();
       return;
     }
@@ -3788,7 +3903,16 @@ int autoLight(int minuteOfDay) {
 // a tap at fingerX, fingerY. Returns true if she wants to see the photos
 bool settingsTap(int minuteOfDay) {
   if (setPage == P_TILES) {
-    if (fingerY < 30) { if (fingerX > 260) showSettings(false); return false; }
+    if (fingerY < 32) {
+      if (fingerX > 250) showSettings(false);
+      if (fingerX < 90) {                                        // the other language
+        english = !english;
+        prefs.putInt("lang", english);
+        reasonVersion = reasonVersion + 1;                       // the small hearts make room for the longer text
+        daysChanged = true;                                      // write the date and the days again
+      }
+      return false;
+    }
     int k = constrain(fingerX * 3 / 320, 0, 2) + (fingerY < 126 ? 0 : 3);
     if (k == 0) return photoCount > 0;
     if (k == 1) setPage = P_TIMER;
@@ -3826,13 +3950,13 @@ bool settingsTap(int minuteOfDay) {
 // a tap on the pages that come from below. Returns true if she wants to draw
 bool sayTap() {
   if (setPage == P_SAY) {
-    if (fingerY < 38) { if (fingerX > 250) showSettings(false); }           // the x
-    else if (fingerY >= 186) {
+    if (fingerY < 34) { if (fingerX > 250) showSettings(false); }           // the x
+    else if (fingerY >= 183) {
       if (!letterHas || fingerX < 160) return true;
       setPage = P_LETTERS;
     }
     else if (sayLit < 0) {
-      sayLit = min(2, (int)(fingerY - 38) / 49) * 2 + (fingerX >= 160);
+      sayLit = min(2, (int)(fingerY - 34) / 49) * 2 + (fingerX >= 151);
       sayAt = millis();
       sayAdd(sayLit);
     }
@@ -3862,7 +3986,7 @@ void connectWifi() {
   if (portal) prefs.putBool("portal", false);
 
   if (ssid.length() && !portal) {                         // we know a network: keep trying for up to 10 minutes
-    showMsg("Підключаюсь до Wi-Fi...", "Інша мережа? Тримай палець 2 с");
+    showMsg(lang("Підключаюсь до Wi-Fi...", "Connecting to Wi-Fi..."), lang("Інша мережа? Тримай палець 2 с", "Other network? Hold for 2 s"));
     WiFi.mode(WIFI_STA);
     uint32_t started = millis(), lastTry = 0, heldSince = 0;
     while (millis() - started < 600000) {
@@ -3907,8 +4031,12 @@ void setup() {
 
   prefs.begin("clock", false);                 // open storage "clock"
   tzChoice = prefs.getString("tzmode", "auto"); // default: find it by the internet address
+  if (prefs.getBytesLength("touch") == sizeof(touchMap)) prefs.getBytes("touch", touchMap, sizeof(touchMap));       // found by /touch
+  LOOK = prefs.getInt("look", 3);
+  if (prefs.isKey("lang")) english = prefs.getInt("lang", 0) == 1;
+  else askLanguage();
 
-  wm.addParameter(&tzParam);
+  wm.addParameter(english ? &tzParamEn : &tzParam);
   wm.setAPCallback(onPortalStart);
   wm.setSaveParamsCallback(onSaveParams);
 
@@ -3932,7 +4060,6 @@ void setup() {
   meetMonth = prefs.getInt("meetm", 0);
   meetDay = prefs.getInt("meetd", 0);
   lightUser = prefs.getInt("light", 0);
-  if (prefs.getBytesLength("touch") == sizeof(touchMap)) prefs.getBytes("touch", touchMap, sizeof(touchMap));       // found by /touch
   sayNow = prefs.getInt("say", 0);             // quick answers that were not sent yet
   introNow = prefs.getBool("intro", false);    // Ihor sent /gift: play the opening after this start
 
@@ -3999,7 +4126,7 @@ void loop() {
     if (before) {                           // several photos in a row are one message
       String old = loadMsg(last);
       int n = before + more;
-      storeMsg(last, old.substring(0, old.indexOf(',') + 1) + String(n) + String(PHOTO_END) + "Я надіслав тобі " + String(n) + " фото ❤");
+      storeMsg(last, old.substring(0, old.indexOf(',') + 1) + String(n) + String(PHOTO_END) + (english ? "I sent you " + String(n) + " photos ❤" : "Я надіслав тобі " + String(n) + " фото ❤"));
     } else {
       if (qCount == MAXQ) { dropFirst(1); if (qPos > 0) qPos--; }
       addMsg(text);
@@ -4257,7 +4384,7 @@ void loop() {
       redraw = true;
       if (setE <= 0 && !setOpen) {                              // closed
         if (setPage == P_LETTER) { startRain(8); letterText = String(); }        // she has read it: hearts
-        if (sayLit >= 0) { startRain(5); showNote(WiFi.status() == WL_CONNECTED ? "Надіслано Ігорю ❤" : "Надішлю, коли буде Wi-Fi ❤"); }
+        if (sayLit >= 0) { startRain(5); showNote(WiFi.status() == WL_CONNECTED ? lang("Надіслано Ігорю ❤", "Sent to Ihor ❤") : lang("Надішлю, коли буде Wi-Fi ❤", "I'll send it when there is Wi-Fi ❤")); }
         sayLit = -1;
         setPage = P_TILES;
       }
