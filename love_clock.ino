@@ -11,10 +11,11 @@
 #include "font_small.h"       // the same font, smaller: for long words
 #include "font_big.h"         // the same font, bigger: for the opening
 #include "emoji.h"            // colour emoji for the opening
-#include "heart_frames.h"     // 96 ready pictures of the turning heart
+#include "heart_frames.h"     // the pictures of the turning heart, packed
 
 // ========== WORDS: change them here ==========
 // The opening. \n = new line. The number is a picture from emoji.h, -1 = no picture
+// (its big font has only Ukrainian letters, digits and . , ! ? - to take less memory)
 struct Intro { const char* text; int emoji; };
 const Intro INTRO[] = {
   {"Привіт, Аліско!", 0},
@@ -136,6 +137,8 @@ const int STRIP_H = 40;
 const int HW = 120, HH = 108;       // heart size in pixels
 uint8_t topC[3], botC[3], bgC[3], cardC[3], btnC[3];   // current colours
 int lastMinute = -1;
+TaskHandle_t clockTask;                               // the task that runs loop()
+volatile uint32_t heartUs = 0, heartCount = 0;          // for the log: time for one picture, pictures drawn
 
 uint8_t mix(uint8_t a, uint8_t b, float t) { return a + (b - a) * t; }
 uint8_t clamp8(float v) { return v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v); }
@@ -171,65 +174,178 @@ void updatePalette(int minuteOfDay) {
 }
 
 // ---------- the heart ----------
-// It works like a flipbook: tools/make_heart.cpp calculated 96 pictures of the turning heart
-// on a PC, and the clock only colours them. A pixel holds: light (7 bits), shine (5), alpha (4).
-// alpha = how much of the pixel is covered by the heart. That is what makes the edges smooth.
+// It works like a flipbook: tools/make_heart.cpp calculated the pictures of the turning heart on a PC,
+// and the clock only lights and colours them. The pictures are packed: 204 KB instead of 1164. How?
+// 1. The heart is symmetrical, so 49 pictures are enough: the other half of the turn is the same in a mirror.
+// 2. A point holds the direction in which the heart looks there: u = left/right, v = up/down, from -127 to 127.
+//    Neighbours look almost the same way, so we make a guess from them and store only the small difference.
 
-// turn one stored pixel into a colour. t = 0..256, where we are on the diagonal gradient
-inline void shadePixel(uint16_t p, int t, int out[3]) {
+// The heart is drawn 33 times a second, so from here to "pop_options" we ask the compiler for fast code.
+// (Arduino normally asks for short code, which is slower.)
+#pragma GCC push_options
+#pragma GCC optimize ("O2")
+
+// A tiny fixed pattern, added before rounding: it hides the steps between colours ("dithering")
+const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+
+// Unpacks one picture, row by row. Each point of "line" = light (7 bits) | shine (5 bits) | alpha (4 bits).
+// alpha = how much of the pixel is covered by the heart. That is what makes the edges smooth.
+struct HeartReader {
+  const uint8_t* d;                       // the next byte...
+  bool second;                            // ...and are we in its second half?
+  bool mirror;
+  int y = -1;                             // which row is in "line" now
+  uint16_t line[HW];
+  int8_t u[2][HW + 1], v[2][HW + 1];      // the directions in this row and in the row above
+  bool on[2][HW + 1];                     // is the heart there?   (+1: an empty place to the left of the first point)
+
+  HeartReader(int frame) {
+    mirror = frame > HEART_FRAMES / 2;
+    d = heartData + heartStart[mirror ? HEART_FRAMES - frame : frame];
+    memset(on, 0, sizeof(on));
+  }
+
+  int half() {                            // the next half of a byte: 0..15
+    second = !second;
+    return second ? *d >> 4 : *d++ & 15;
+  }
+
+  void next() {
+    y++;
+    int8_t *U = u[y & 1] + 1, *V = v[y & 1] + 1;                  // this row
+    int8_t *upU = u[~y & 1] + 1, *upV = v[~y & 1] + 1;            // the row above
+    bool *here = on[y & 1] + 1, *above = on[~y & 1] + 1;
+    memset(on[y & 1], 0, HW + 1);
+    memset(line, 0, sizeof(line));
+    int x = d[0], end = x + d[1];                                 // a row starts with: first column, how many columns
+    d += 2;
+    second = false;
+    for (; x < end; x++) {
+      // 0..8 = a tiny difference. 9..14 = one more half follows: a bigger difference, or a soft edge. 15 = no difference, u and v follow
+      int alpha = 15, n = half(), more = n > 8 && n < 15 ? (n - 9) * 16 + half() : -1;
+      if (more > 80) {                                            // a soft edge: first alpha, then the direction as usual
+        alpha = more - 81;
+        if (!alpha) continue;
+        n = half();
+        more = n > 8 && n < 15 ? (n - 9) * 16 + half() : -1;
+      }
+      int a = 0, b = 0;                                           // the direction
+      if (n == 15) {
+        a = half() << 4; a |= half(); a = (int8_t)a;
+        b = half() << 4; b |= half(); b = (int8_t)b;
+      } else {
+        if (here[x - 1] && above[x] && above[x - 1]) {            // the guess: it goes on like the neighbours
+          a = U[x - 1] + upU[x] - upU[x - 1];
+          b = V[x - 1] + upV[x] - upV[x - 1];
+        }
+        else if (above[x])    { a = upU[x];    b = upV[x]; }
+        else if (here[x - 1]) { a = U[x - 1];  b = V[x - 1]; }
+        a += more < 0 ? n / 3 - 1 : more / 9 - 4;                 // plus the stored difference
+        b += more < 0 ? n % 3 - 1 : more % 9 - 4;
+      }
+      U[x] = a; V[x] = b; here[x] = true;
+
+      // How much does this point look towards the light, and towards the shine? 32768 = straight at it.
+      // (u, v on a flat map -> a direction in space: (2u, 2v, 1 - u*u - v*v) / (1 + u*u + v*v), and 127 means 1.0)
+      int s = a * a + b * b, k = (1 << 29) / (16129 + s), m = mirror ? -a : a;
+      int light = (254 * (-128 * m + 154 * b) + 159 * (16129 - s) >> 8) * k >> 14;
+      int shine = (254 *  (-71 * m +  86 * b) + 231 * (16129 - s) >> 8) * k >> 14;
+      light += 8192;
+      light = 387 + (light > 0 ? light * 1239 >> 15 : 0);         // never completely dark. 110 * 16 = normal
+      if (shine < 23000) shine = 0;
+      else {
+        for (int i = 0; i < 4; i++) shine = shine * shine >> 15;  // to the power of 16: small and sharp
+        shine = shine * 496 >> 15;
+        if (shine > 496) shine = 496;                             // 31 * 16 is the most that fits into 5 bits
+      }
+      int px = mirror ? HW - 1 - x : x, di = BAYER[y & 3][px & 3];
+      line[px] = (light + di >> 4) << 9 | (shine + di >> 4) << 4 | alpha;
+    }
+    if (second) d++;                                              // every row starts with a whole byte
+  }
+};
+
+// turn one point into a colour. grad = the colour of the gradient at this place, 256 times bigger
+inline void shadePixel(uint16_t p, const uint16_t grad[3], int out[3]) {
   int light = p >> 9, shine = (p >> 4) & 31;      // light 110 = normal
   shine = shine * shine / 5;
-  for (int c = 0; c < 3; c++) {
-    int v = (topC[c] * (256 - t) + botC[c] * t) * light / (256 * 110) + shine;
-    out[c] = v > 255 ? 255 : v;
-  }
+  for (int c = 0; c < 3; c++) out[c] = grad[c] * light / (256 * 110) + shine;
+}
+
+// red, green, blue 0..255 -> 16 bits for the screen, with the dither pattern
+inline uint16_t packPixel(const int c[3], int x, int y) {
+  int k = BAYER[y & 3][x & 3], r = c[0] + k / 2, g = c[1] + k / 4, b = c[2] + k / 2;
+  if (r > 255) r = 255;
+  if (g > 255) g = 255;
+  if (b > 255) b = 255;
+  return __builtin_bswap16((r & 0xF8) << 8 | (g & 0xFC) << 3 | b >> 3);     // sprites store colours byte-swapped
 }
 
 // draw picture number "frame" into the heart sprite. size 1 = full size, 0.36 = small
 void drawHeart(int frame, float size) {
   uint16_t* buf = (uint16_t*)heart.getBuffer();
   if (!buf) return;
-  uint16_t bg = __builtin_bswap16(tft.color565(bgC[0], bgC[1], bgC[2]));   // sprites store colours byte-swapped
+  uint16_t bg = __builtin_bswap16(tft.color565(bgC[0], bgC[1], bgC[2]));
+  uint16_t grad[256][3];                         // the gradient: light colour in the top left corner, deep in the bottom right
+  for (int t = 0; t < 256; t++)
+    for (int c = 0; c < 3; c++) grad[t][c] = topC[c] * (256 - t) + botC[c] * t;
+  HeartReader picture(frame);
+  int c[3];
 
-  const uint16_t* row[HH];                       // where each row of this picture starts
-  const uint16_t* d = heartData + heartStart[frame];
-  for (int j = 0; j < HH; j++) { row[j] = d; d += 1 + (*d >> 8); }
+  if (size > 0.99f) {                            // full size, the usual case: point by point
+    for (int y = 0; y < HH; y++) {
+      picture.next();
+      for (int x = 0; x < HW; x++) {
+        uint16_t p = picture.line[x];
+        int al = p & 15;
+        if (!al) { *buf++ = bg; continue; }
+        shadePixel(p, grad[(x * 128) / HW + (y * 128) / HH], c);
+        for (int i = 0; i < 3; i++) {
+          if (c[i] > 255) c[i] = 255;
+          if (al < 15) c[i] = (c[i] * al + bgC[i] * (15 - al)) / 15;         // the edge: mix with the background
+        }
+        *buf++ = packPixel(c, x, y);
+      }
+    }
+    return;
+  }
 
-  // 5 and 6 bits per colour are not many, so smooth shades would turn into stripes.
-  // Adding a tiny fixed pattern before rounding hides them ("dithering").
-  static const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-  int n = size > 0.99f ? 1 : (size > 0.6f ? 2 : 3);   // smaller heart: average n x n points
+  // a smaller heart: every pixel is the average of n x n points
+  int n = size > 0.6f ? 2 : 3;
   int step = 65536 / (size * n), half = step / 2;
-
+  uint16_t rows[3][HW];                          // the rows we need for one line on the screen
+  int rowY[3];
   for (int py = 0; py < HH; py++) {
+    for (int sy = 0; sy < n; sy++) {
+      int y = HH / 2 + (((py - HH / 2) * n + sy) * step + half >> 16);
+      rowY[sy] = y;
+      if (y < 0 || y >= HH) continue;
+      while (picture.y < y) picture.next();
+      memcpy(rows[sy], picture.line, sizeof(rows[sy]));
+    }
     for (int px = 0; px < HW; px++) {
-      int r = 0, g = 0, b = 0, cover = 0, c[3];
+      int sum[3] = {0, 0, 0}, cover = 0;
       for (int sy = 0; sy < n; sy++) {
-        int y = n == 1 ? py : HH / 2 + (((py - HH / 2) * n + sy) * step + half >> 16);
+        int y = rowY[sy];
         if (y < 0 || y >= HH) continue;
-        const uint16_t* q = row[y];
-        int first = *q & 0xFF, len = *q >> 8;
         for (int sx = 0; sx < n; sx++) {
-          int x = n == 1 ? px : HW / 2 + (((px - HW / 2) * n + sx) * step + half >> 16);
-          if (x < first || x >= first + len) continue;
-          uint16_t p = q[1 + x - first];
-          int al = p & 15;
+          int x = HW / 2 + (((px - HW / 2) * n + sx) * step + half >> 16);
+          if (x < 0 || x >= HW) continue;
+          int al = rows[sy][x] & 15;
           if (!al) continue;
-          shadePixel(p, (x * 128) / HW + (y * 128) / HH, c);
-          r += c[0] * al; g += c[1] * al; b += c[2] * al; cover += al;
+          shadePixel(rows[sy][x], grad[(x * 128) / HW + (y * 128) / HH], c);
+          for (int i = 0; i < 3; i++) sum[i] += (c[i] > 255 ? 255 : c[i]) * al;
+          cover += al;
         }
       }
-      if (!cover) { buf[py * HW + px] = bg; continue; }
-      int full = 15 * n * n, rest = full - cover;     // mix with the background at the edge
-      int k = BAYER[py & 3][px & 3];
-      r = (r + bgC[0] * rest) / full + k / 2;
-      g = (g + bgC[1] * rest) / full + k / 4;
-      b = (b + bgC[2] * rest) / full + k / 2;
-      if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255;
-      buf[py * HW + px] = __builtin_bswap16(tft.color565(r, g, b));
+      if (!cover) { *buf++ = bg; continue; }
+      int full = 15 * n * n;
+      for (int i = 0; i < 3; i++) c[i] = (sum[i] + bgC[i] * (full - cover)) / full;
+      *buf++ = packPixel(c, px, py);
     }
   }
 }
+#pragma GCC pop_options
 
 // ---------- Telegram: the bot "Eros" ----------
 WiFiClientSecure tgClient;        // encrypted connection
@@ -1003,6 +1119,10 @@ void telegramTask(void*) {
       uint32_t freeMem = heap_caps_get_free_size(MALLOC_CAP_8BIT);
       Serial.printf("free memory %u, biggest block %u\n", (unsigned)freeMem,
                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+      Serial.printf("heart: %u us for a picture, %u pictures in a minute. never used: %u bytes of this stack, %u of the loop's\n",
+                    (unsigned)heartUs, (unsigned)heartCount, (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+                    (unsigned)uxTaskGetStackHighWaterMark(clockTask));
+      heartCount = 0;
       if (freeMem < 20000) ESP.restart();  // safety net: a fresh start beats a frozen clock
     }
     vTaskDelay(pdMS_TO_TICKS(more ? 100 : 2000));   // ask Telegram every 2 seconds
@@ -1683,6 +1803,12 @@ void introPage(const char* line1, const char* line2, int emoji, float a) {
   int k32 = a * 32, rise = (1 - a) * 14;                         // comes up a little while it appears
   int y1 = emoji >= 0 ? (line2[0] ? 142 : 156) : (line2[0] ? 104 : 120);
   uint16_t* buf = (uint16_t*)strip.getBuffer();
+  uint16_t colour[16];                                           // the 16 colours of this picture, as bright as we need them now
+  for (int k = 0; k < 16 && emoji >= 0; k++) {
+    uint32_t c = emojiColour[emoji][k];
+    c = ((c | c << 16) & 0x07E0F81F) * k32 >> 5 & 0x07E0F81F;    // red, green and blue at once
+    colour[k] = __builtin_bswap16((uint16_t)(c | c >> 16));
+  }
   for (int top = 0; top < 240; top += STRIP_H) {
     strip.fillSprite(TFT_BLACK);
     if (emoji >= 0)
@@ -1690,9 +1816,8 @@ void introPage(const char* line1, const char* line2, int emoji, float a) {
         int y = 44 + rise + j - top;
         if (y < 0 || y >= STRIP_H) continue;
         for (int i = 0; i < EMOJI; i++) {
-          uint32_t c = emojiData[emoji][j * EMOJI + i];
-          c = ((c | c << 16) & 0x07E0F81F) * k32 >> 5 & 0x07E0F81F;           // darker or brighter, all three colours at once
-          buf[y * 320 + 128 + i] = __builtin_bswap16((uint16_t)(c | c >> 16));
+          uint8_t two = emojiData[emoji][(j * EMOJI + i) / 2];   // one byte holds two points
+          buf[y * 320 + 128 + i] = colour[i & 1 ? two & 15 : two >> 4];
         }
       }
     strip.setTextSize(1);
@@ -2246,6 +2371,7 @@ void setup() {
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 
   // Telegram runs in the background on core 0 (the heart runs on core 1)
+  clockTask = xTaskGetCurrentTaskHandle();
   xTaskCreatePinnedToCore(telegramTask, "telegram", 12288, nullptr, 1, nullptr, 0);
   tft.fillScreen(TFT_BLACK);
 }
@@ -2555,7 +2681,10 @@ void loop() {
   int frame = (int)(turn * HEART_FRAMES) % HEART_FRAMES;
   if (frame == lastFrame && !redraw) { delay(2); return; }       // same picture: nothing to do
   lastFrame = frame;
+  uint32_t t0 = micros();
   drawHeart(frame, lerpf(1.0f, 0.36f, openE));
+  heartUs = micros() - t0;
+  heartCount = heartCount + 1;
   if (redraw) { redraw = false; drawScreen(); }
   else {
     drawHeartOnly();

@@ -1,12 +1,19 @@
 // make_heart.cpp - runs on a PC, not on the clock.
-// It calculates 96 smooth pictures of the turning heart and writes them to heart_frames.cpp
-//   g++ -O3 make_heart.cpp -o make_heart && ./make_heart
+// It calculates smooth pictures of the turning heart and writes them, packed, to heart_frames.cpp
+//   g++ -O3 -fopenmp make_heart.cpp -o make_heart && ./make_heart
+//
+// Two tricks make them 6 times smaller than before:
+// 1. A picture does not hold colours but the DIRECTION in which every point of the heart looks (u, v).
+//    The heart is symmetrical, so the second half of the turn is the mirror image of the first: 49 pictures, not 96.
+// 2. Neighbouring points look almost the same way, so we store only the small DIFFERENCE from a guess.
+//    Most points then need half a byte.
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 #include <algorithm>
-const int HW = 120, HH = 108, FRAMES = 96;   // picture size, pictures per half turn
+const int HW = 120, HH = 108, FRAMES = 96, STORED = FRAMES / 2 + 1;   // picture size, pictures per half turn
 const int G = 4;                             // the shape is calculated on a 4x finer grid
 const int SS = 5;                            // 5x5 samples per pixel = smooth edges
 const float DEPTH = 24;                      // half thickness of the heart in pixels
@@ -62,18 +69,18 @@ int main() {
     return (p[0] * (1-u) + p[1] * u) * (1-v) + (p[W] * (1-u) + p[W+1] * u) * v;
   };
 
-  const float Lx = -0.501f, Ly = 0.602f, Lz = 0.622f, Hx = -0.278f, Hy = 0.334f, Hz = 0.901f;
-  std::vector<uint32_t> start; std::vector<uint16_t> data;
-  for (int fr = 0; fr < FRAMES; fr++) {
+  // 2) for every picture and pixel: how much is covered (0..15) and the direction (u, v), each -127..127
+  struct P { uint8_t alpha; int8_t u, v; };
+  std::vector<P> pic((size_t)STORED * HH * HW);
+  #pragma omp parallel for schedule(dynamic)
+  for (int fr = 0; fr < STORED; fr++) {
     float an = M_PI * fr / FRAMES, c = cosf(an), s = sinf(an);
-    start.push_back(data.size());
-    for (int py = 0; py < HH; py++) {
-      uint16_t row[HW]; int a = HW, b = -1;
+    for (int py = 0; py < HH; py++)
       for (int px = 0; px < HW; px++) {
-        float light = 0, shine = 0; int hit = 0;
+        float mx = 0, my = 0, mz = 0; int hit = 0;
         for (int sy = 0; sy < SS; sy++) for (int sx = 0; sx < SS; sx++) {
           float X = px + (sx + 0.5f) / SS - HW / 2.0f, Y = py + (sy + 0.5f) / SS;
-          // 2) look along the view direction until we hit the surface z*z = height squared
+          // look along the view direction until we hit the surface z*z = height squared
           auto inside = [&](float d) { float z = X * s + d * c; return at(X * c - d * s + HW / 2.0f, Y) - z * z; };
           float d = 62; bool ok = false;
           for (; d > -62; d -= 0.5f) if (inside(d) > 0) { ok = true; break; }
@@ -85,32 +92,59 @@ int main() {
           float nx = -(at(x + 0.6f, Y) - at(x - 0.6f, Y)) / 1.2f, ny = (at(x, Y + 0.6f) - at(x, Y - 0.6f)) / 1.2f, nz = 2 * z;
           float l = sqrtf(nx * nx + ny * ny + nz * nz) + 1e-6f; nx /= l; ny /= l; nz /= l;
           float rx = nx * c + nz * s, rz = -nx * s + nz * c;
-          float diff = std::max(0.0f, (rx * Lx + ny * Ly + rz * Lz + 0.25f) / 1.25f);   // soft light
-          float sp = std::max(0.0f, rx * Hx + ny * Hy + rz * Hz);
-          light += 0.22f + 0.88f * diff; shine += powf(sp, 32) * 0.75f; hit++;
+          mx += rx; my += ny; mz += rz; hit++;
         }
-        int alpha = lroundf(hit * 15.0f / (SS * SS));
-        if (!alpha) { row[px] = 0; continue; }
-        // few steps per value: a small fixed pattern hides the steps ("dithering")
-        static const int B[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-        float di = (B[py & 3][px & 3] + 0.5f) / 16;
-        int li = std::min(127, (int)(light / hit * 110 + di));
-        int sh = std::min(31, (int)(sqrtf(shine / hit / 0.75f) * 31 + di));   // square root: more steps for faint shine
-        row[px] = li << 9 | sh << 4 | alpha;
-        a = std::min(a, px); b = px;
+        P& p = pic[((size_t)fr * HH + py) * HW + px];
+        p.alpha = lroundf(hit * 15.0f / (SS * SS));
+        p.u = p.v = 0;
+        if (!p.alpha) continue;
+        float l = sqrtf(mx * mx + my * my + mz * mz) + 1e-9f, nz = std::max(0.0f, mz / l);
+        p.u = lroundf(mx / l / (1 + nz) * 127);              // "stereographic": the same precision everywhere
+        p.v = lroundf(my / l / (1 + nz) * 127);
       }
-      if (b < 0) { data.push_back(0); continue; }
-      data.push_back((b - a + 1) << 8 | a);          // where this row starts and how long it is
-      data.insert(data.end(), row + a, row + b + 1);
+  }
+
+  // 3) pack them. One row: first column, number of columns, then the pixels in half bytes:
+  //      0..8        the guess was right within 1:  (du+1)*3 + (dv+1), fully covered
+  //      9..14, x    code = (n-9)*16 + x.  0..80: within 4, (du+4)*9 + (dv+4).  81..95: soft edge, alpha = code-81, then the direction
+  //      15, 4 more  u and v as they are
+  std::vector<uint8_t> out; std::vector<uint32_t> start;
+  for (int fr = 0; fr < STORED; fr++) {
+    start.push_back(out.size());
+    const P* q = &pic[(size_t)fr * HH * HW];
+    for (int y = 0; y < HH; y++) {
+      int a = 0, b = HW - 1;
+      while (a < HW && !q[y * HW + a].alpha) a++;
+      if (a == HW) { out.push_back(0); out.push_back(0); continue; }
+      while (!q[y * HW + b].alpha) b--;
+      out.push_back(a); out.push_back(b - a + 1);
+      std::vector<uint8_t> n;
+      for (int x = a; x <= b; x++) {
+        const P& p = q[y * HW + x];
+        if (p.alpha < 15) { int code = 81 + p.alpha; n.push_back(9 + (code >> 4)); n.push_back(code & 15); }
+        if (!p.alpha) continue;
+        const P* L = x > a && q[y * HW + x - 1].alpha ? &q[y * HW + x - 1] : nullptr;
+        const P* U = y && q[(y - 1) * HW + x].alpha ? &q[(y - 1) * HW + x] : nullptr;
+        const P* C = y && x && q[(y - 1) * HW + x - 1].alpha ? &q[(y - 1) * HW + x - 1] : nullptr;
+        int gu = 0, gv = 0;                                  // the guess: continue the slope of the neighbours
+        if (L && U && C) { gu = L->u + U->u - C->u; gv = L->v + U->v - C->v; }
+        else if (U) { gu = U->u; gv = U->v; }
+        else if (L) { gu = L->u; gv = L->v; }
+        int du = p.u - gu, dv = p.v - gv;
+        if (abs(du) <= 1 && abs(dv) <= 1) n.push_back((du + 1) * 3 + dv + 1);
+        else if (abs(du) <= 4 && abs(dv) <= 4) { int code = (du + 4) * 9 + dv + 4; n.push_back(9 + (code >> 4)); n.push_back(code & 15); }
+        else { uint8_t u = p.u, v = p.v; n.push_back(15); n.push_back(u >> 4); n.push_back(u & 15); n.push_back(v >> 4); n.push_back(v & 15); }
+      }
+      if (n.size() & 1) n.push_back(0);
+      for (size_t k = 0; k < n.size(); k += 2) out.push_back(n[k] << 4 | n[k + 1]);
     }
   }
-  start.push_back(data.size());
   FILE* o = fopen("heart_frames.cpp", "w");
-  fprintf(o, "// Made by tools/make_heart.cpp - do not edit by hand.\n// %d pictures of the turning heart, %u KB.\n#include \"heart_frames.h\"\n", FRAMES, (unsigned)(data.size() / 512));
+  fprintf(o, "// Made by tools/make_heart.cpp - do not edit by hand.\n// %d pictures of the turning heart, %u KB.\n#include \"heart_frames.h\"\n", STORED, (unsigned)(out.size() / 1024));
   fprintf(o, "const uint32_t heartStart[] = {");
-  for (size_t k = 0; k < start.size(); k++) fprintf(o, "%u,", start[k]);
-  fprintf(o, "};\nconst uint16_t heartData[] = {\n");
-  for (size_t k = 0; k < data.size(); k++) fprintf(o, "%u,%s", data[k], k % 24 == 23 ? "\n" : "");
+  for (uint32_t k : start) fprintf(o, "%u,", k);
+  fprintf(o, "};\nconst uint8_t heartData[] = {\n");
+  for (size_t k = 0; k < out.size(); k++) fprintf(o, "%u,%s", out[k], k % 32 == 31 ? "\n" : "");
   fprintf(o, "};\n"); fclose(o);
-  printf("%zu bytes\n", data.size() * 2);
+  printf("%zu bytes\n", out.size());
 }
