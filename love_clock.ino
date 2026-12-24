@@ -468,6 +468,10 @@ bool sendMenu() {
   String body = String("{\"scope\":{\"type\":\"chat\",\"chat_id\":") + MY_CHAT_ID + "},\"commands\":["
     "{\"command\":\"reason\",\"description\":\"Маленьке нагадування\"},"
     "{\"command\":\"reasons\",\"description\":\"Які нагадування ще чекають\"},"
+    "{\"command\":\"add_special_day\",\"description\":\"Додати особливий день\"},"
+    "{\"command\":\"write_text_to_day\",\"description\":\"Змінити текст особливого дня\"},"
+    "{\"command\":\"special_days\",\"description\":\"Усі особливі дні\"},"
+    "{\"command\":\"day\",\"description\":\"Показати інший день на 5 хвилин\"},"
     "{\"command\":\"photos\",\"description\":\"Показати всі фото на годиннику\"},"
     "{\"command\":\"remove\",\"description\":\"Видалити фото\"},"
     "{\"command\":\"intro\",\"description\":\"Показати заставку зараз\"},"
@@ -541,13 +545,154 @@ void listReasons() {
   tgSend(all.c_str());
 }
 
+// ---------- special days that Ihor adds from Telegram ----------
+// They are saved in /days.txt, one line for each day: "8 3 text". They are stronger than the SPECIAL list
+// at the top of this file. An empty text means "Ihor removed this day".
+struct MyDay { int day, month; char text[80]; };
+const int MAX_DAYS = 20, DAY_LETTERS = 34;
+MyDay myDays[MAX_DAYS];
+volatile int myDayCount = 0;
+volatile bool daysChanged = false;    // Telegram task -> loop: "read the special days again"
+int askedDay = 0;                     // 0 = nothing, 1 = waiting for a date, 2 = waiting for a text
+int askDay = 0, askMonth = 0;         // the date Ihor is writing about
+
+// "13.01", "13/1", "13 1" or "_13_01" -> day and month
+bool readDate(String text, int& day, int& month) {
+  text.replace("_", " ");
+  text.trim();
+  static const int LONG[] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (sscanf(text.c_str(), "%d%*[./ -]%d", &day, &month) != 2) return false;
+  return month >= 1 && month <= 12 && day >= 1 && day <= LONG[month - 1];
+}
+
+void saveDays() {
+  File f = LittleFS.open("/days.txt", "w");
+  if (!f) return;
+  for (int k = 0; k < myDayCount; k++) f.printf("%d %d %s\n", myDays[k].day, myDays[k].month, myDays[k].text);
+  f.close();
+}
+
+// add a day, or change its text. false = no more room
+bool setDay(int day, int month, const char* text) {
+  int k = 0;
+  while (k < myDayCount && (myDays[k].day != day || myDays[k].month != month)) k++;
+  if (k == MAX_DAYS) return false;
+  portENTER_CRITICAL(&photoLock);                 // the other core reads this list
+  myDays[k].day = day;
+  myDays[k].month = month;
+  strncpy(myDays[k].text, text, sizeof(myDays[k].text) - 1);
+  myDays[k].text[sizeof(myDays[k].text) - 1] = 0;
+  if (k == myDayCount) myDayCount = k + 1;
+  portEXIT_CRITICAL(&photoLock);
+  return true;
+}
+
+void loadDays() {
+  if (!LittleFS.exists("/days.txt")) return;
+  File f = LittleFS.open("/days.txt", "r");
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    int a = line.indexOf(' '), b = line.indexOf(' ', a + 1);
+    if (a > 0 && b > 0) setDay(line.substring(0, a).toInt(), line.substring(a + 1, b).toInt(), line.substring(b + 1).c_str());
+  }
+  f.close();
+}
+
+// is this day in the list at the top of the file?
+const char* builtInDay(int day, int month) {
+  for (const Special& s : SPECIAL) if (s.day == day && s.month == month) return s.text;
+  return nullptr;
+}
+
+// Ihor's own days. 1 = found (the text is in out), 0 = he removed this day, -1 = nothing about this day
+int findMyDay(int day, int month, char* out, size_t size) {
+  int found = -1;
+  portENTER_CRITICAL(&photoLock);
+  for (int k = 0; k < myDayCount; k++)
+    if (myDays[k].day == day && myDays[k].month == month) { found = myDays[k].text[0] ? 1 : 0; strncpy(out, myDays[k].text, size - 1); out[size - 1] = 0; }
+  portEXIT_CRITICAL(&photoLock);
+  return found;
+}
+
+void askDate() {
+  askedDay = 1;
+  tgSend("📅 Який день? Напиши дату, наприклад: 05.06");
+}
+
+// Ihor's answer: first the date, then the text
+void dayAnswer(const String& text) {
+  char reply[300], old[80];
+  if (askedDay == 1) {
+    if (!readDate(text, askDay, askMonth)) { tgSend("Не розумію дату. Напиши день і місяць, наприклад: 05.06"); return; }
+    askedDay = 2;
+    int mine = findMyDay(askDay, askMonth, old, sizeof(old));
+    if (mine < 0 && builtInDay(askDay, askMonth)) { snprintf(old, sizeof(old), "%s", builtInDay(askDay, askMonth)); mine = 1; }
+    if (mine == 1) snprintf(reply, sizeof(reply), "Зараз %02d.%02d написано: «%s»\n\n✍️ Напиши новий текст (до %d символів)", askDay, askMonth, old, DAY_LETTERS);
+    else snprintf(reply, sizeof(reply), "✍️ Що написати на екрані %02d.%02d? До %d символів, сердечко ❤ можна", askDay, askMonth, DAY_LETTERS);
+    tgSend(reply);
+    return;
+  }
+  static char buf[800];
+  strncpy(buf, text.c_str(), sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = 0;
+  cleanText(buf);
+  int letters = 0;
+  for (char* c = buf; *c; c++) if ((*c & 0xC0) != 0x80) letters++;
+  if (letters == 0 || letters > DAY_LETTERS) {
+    snprintf(reply, sizeof(reply), "Потрібно від 1 до %d символів, а тут %d. Напиши ще раз", DAY_LETTERS, letters);
+    tgSend(reply);
+    return;
+  }
+  askedDay = 0;
+  if (!setDay(askDay, askMonth, buf)) { tgSend("⚠️ Вже 20 днів. Спочатку видали якийсь: /special_days"); return; }
+  saveDays();
+  daysChanged = true;
+  snprintf(reply, sizeof(reply), "✅ %02d.%02d: «%s»\n\nПодивитися: /day_%02d_%02d\nУсі дні: /special_days", askDay, askMonth, buf, askDay, askMonth);
+  tgSend(reply);
+}
+
+void listDays() {
+  String all = "📅 Особливі дні:\n";
+  char line[200], text[80];
+  for (int month = 1; month <= 12; month++)
+    for (int day = 1; day <= 31; day++) {
+      int mine = findMyDay(day, month, text, sizeof(text));
+      const char* show = mine == 1 ? text : mine < 0 ? builtInDay(day, month) : nullptr;
+      if (!show) continue;
+      snprintf(line, sizeof(line), "\n%02d.%02d – %s\nвидалити: /remove_day_%02d_%02d\n", day, month, show, day, month);
+      all += line;
+      if (all.length() > 3000) { tgSend(all.c_str()); all = String(); }
+    }
+  all += "\nІ 22 число кожного місяця.\nДодати або змінити: /add_special_day";
+  tgSend(all.c_str());
+}
+
+void removeDay(const String& date) {
+  int day, month;
+  char text[80];
+  int mine = readDate(date, day, month) ? findMyDay(day, month, text, sizeof(text)) : 0;
+  if (mine == 0 || (mine < 0 && !builtInDay(day, month))) { tgSend("Такого дня немає в списку: /special_days"); return; }
+  if (!setDay(day, month, "")) { tgSend("⚠️ Не вийшло видалити"); return; }
+  if (!builtInDay(day, month)) {                  // his own day: take it out of the list completely
+    portENTER_CRITICAL(&photoLock);
+    int k = 0;
+    while (k < myDayCount && (myDays[k].day != day || myDays[k].month != month)) k++;
+    for (; k + 1 < myDayCount; k++) myDays[k] = myDays[k + 1];
+    myDayCount = myDayCount - 1;
+    portEXIT_CRITICAL(&photoLock);
+  }
+  saveDays();
+  daysChanged = true;
+  tgSend("🗑 Видалено");
+}
+
 // /day 26.12: show another date for 5 minutes, to see how it will look
 volatile long testShift = 0;          // how many seconds the shown date is ahead of the real one
 volatile uint32_t testAt = 0;
 
 void showDay(const String& text) {
   int day = 0, month = 0;
-  if (sscanf(text.c_str(), "%d.%d", &day, &month) != 2 || day < 1 || day > 31 || month < 1 || month > 12) {
+  if (!readDate(text, day, month)) {
     testShift = 0;
     tgSend("Показую справжню дату. Щоб побачити іншу, напиши, наприклад: /day 13.01");
     return;
@@ -568,7 +713,8 @@ void showDay(const String& text) {
 
 // commands for Ihor only
 void command(const String& c) {
-  askedReason = false;                        // another command: forget the unfinished /reason
+  askedReason = false;                        // another command: forget the unfinished questions
+  askedDay = 0;
   if (c == "/gift") {
     prefs.putBool("intro", true);
     tgSend("🎁 Готово. Вимкни годинник: заставка зіграє один раз, коли його увімкнуть наступного разу і він знайде Wi-Fi");
@@ -580,6 +726,12 @@ void command(const String& c) {
     tgSend("✍️ Напиши нагадування наступним повідомленням (до 180 символів)");
   } else if (c.startsWith("/reason ") || c.startsWith("/reason\n")) {
     addReason(c.substring(8));
+  } else if (c == "/add_special_day" || c == "/write_text_to_day") {
+    askDate();
+  } else if (c == "/special_days") {
+    listDays();
+  } else if (c.startsWith("/remove_day_")) {
+    removeDay(c.substring(12));
   } else if (c.startsWith("/day")) {
     showDay(c.substring(4));
   } else if (c == "/reasons") {
@@ -597,8 +749,8 @@ void command(const String& c) {
   } else if (c.startsWith("/remove_")) {
     tgSend(removePhoto(c.substring(8).toInt()) ? "🗑 Видалено" : "Такого фото вже немає");
   } else {
-    char reply[600];
-    snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/reason – маленьке нагадування\n/reasons – які ще чекають\n/gift – підготувати як подарунок\n"
+    static char reply[900];
+    snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/reason – маленьке нагадування\n/reasons – які ще чекають\n/add_special_day – додати особливий день\n/write_text_to_day – змінити текст дня\n/special_days – усі особливі дні\n/gift – підготувати як подарунок\n"
              "/intro – показати заставку зараз\n/day 13.01 – показати інший день на 5 хвилин\n/photos – усі фото, і як їх видалити\n\nФото: %d з %d", (int)photoCount, MAXP);
     tgSend(reply);
   }
@@ -635,6 +787,7 @@ bool tgCheckMessages() {
     doc.clear();                                                // free the memory before the next request
     if (photo.length()) takePhoto(photo, caption, group);
     else if (text[0] == '/') command(text);
+    else if (text.length() && askedDay) dayAnswer(text);
     else if (text.length() && askedReason) { askedReason = false; addReason(text); }
     else if (text.length()) { deliver(text); tgSend("💌 Доставлено на годинник"); }
     else tgSend("Я розумію тільки текст і фото 🙂");
@@ -799,7 +952,7 @@ void loadPage() {
 }
 
 // ---------- drawing ----------
-char timeStr[6] = "", dateStr[64] = "", daysStr[48] = "";
+char timeStr[6] = "", dateStr[80] = "", daysStr[48] = "";
 float openE = 0;                  // 0 = clock screen, 1 = message open, in between = moving
 
 float lerpf(float a, float b, float t) { return a + (b - a) * t; }
@@ -1143,7 +1296,10 @@ void drawStrip(int top) {
     strip.setTextSize(1);
     strip.setTextDatum(middle_center);
     strip.setTextColor(blend(bgC, WHITE_C, a));
+    int wide = strip.textWidth(dateStr);
+    if (wide > 306) strip.setTextSize(306.0f / wide);  // a long text: a little smaller
     strip.drawString(dateStr, 160, 190 - top);
+    strip.setTextSize(1);
     strip.drawString(daysStr, 160, 213 - top);
   }
 
@@ -1251,8 +1407,11 @@ long daysTogether = 0;
 // text for a special day, or false on a normal day
 bool specialText(struct tm& now, char* out, size_t size) {
   int day = now.tm_mday, month = now.tm_mon + 1;
-  for (const Special& s : SPECIAL)
-    if (s.day == day && s.month == month) { snprintf(out, size, "%s", s.text); return true; }
+  char text[80];
+  int mine = findMyDay(day, month, text, sizeof(text));          // Ihor's own days first
+  if (mine == 0) return false;
+  if (mine < 0 && builtInDay(day, month)) { snprintf(text, sizeof(text), "%s", builtInDay(day, month)); mine = 1; }
+  if (mine == 1) { snprintf(out, size, "%s", text); return true; }
   int months = (now.tm_year + 1900 - 2026) * 12 + month - 8;     // since 22 August 2026
   if (day != 22 || months <= 0) return false;
   if (months % 12 == 0) snprintf(out, size, "%d %s разом ❤", months / 12, plural(months / 12, "рік", "роки", "років"));
@@ -1822,6 +1981,7 @@ void setup() {
 
   storageOK = LittleFS.begin(true);            // photo storage (prepared by itself the first time)
   loadPhotoList();
+  loadDays();
   lightUser = prefs.getInt("light", 0);
   reasonFirst = prefs.getInt("rfirst", 0);
   reasonNext = prefs.getInt("rnext", 0);
@@ -1849,6 +2009,7 @@ void loop() {
   static long shownShift = 0;
   static bool newDay = false;
   if (testShift && millis() - testAt > 300000) testShift = 0;               // /day is over
+  if (daysChanged) { daysChanged = false; lastMinute = -1; newDay = true; }
   if (testShift != shownShift) { shownShift = testShift; lastMinute = -1; newDay = true; }
   if (testShift) { time_t t = time(nullptr) + testShift; localtime_r(&t, &now); }
 
