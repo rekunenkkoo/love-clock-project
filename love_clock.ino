@@ -490,6 +490,7 @@ bool sendMenu() {
     "{\"command\":\"write_text_to_day\",\"description\":\"Змінити текст особливого дня\"},"
     "{\"command\":\"special_days\",\"description\":\"Усі особливі дні\"},"
     "{\"command\":\"meet\",\"description\":\"Відлік до зустрічі\"},"
+    "{\"command\":\"remove_meet\",\"description\":\"Прибрати відлік\"},"
     "{\"command\":\"day\",\"description\":\"Показати інший день на 5 хвилин\"},"
     "{\"command\":\"photos\",\"description\":\"Показати всі фото на годиннику\"},"
     "{\"command\":\"remove\",\"description\":\"Видалити фото\"},"
@@ -800,13 +801,26 @@ long daysUntil(int day, int month) {
   return days;
 }
 
+void saveMeet() {
+  prefs.putInt("meetd", meetDay);
+  prefs.putInt("meetm", meetMonth);
+  prefs.putInt("meety", meetYear);
+  daysChanged = true;
+  reasonVersion = reasonVersion + 1;               // the small hearts may have to make room for the longer text
+}
+
+void removeMeet() {
+  tgSend(meetDay ? "🗑 Відлік прибрано" : "Відліку немає. Додати: /meet 02.01");
+  meetDay = 0;
+  saveMeet();
+}
+
 void setMeet(const String& text) {
-  char reply[160];
+  char reply[220];
   int day = 0, month = 0;
   if (!readDate(text, day, month)) {
-    if (meetDay) tgSend("🗑 Відлік вимкнено. Увімкнути: /meet 02.01");
-    else tgSend("Напиши дату зустрічі, наприклад: /meet 02.01");
-    meetDay = 0;
+    tgSend(meetDay ? "Напиши дату зустрічі, наприклад: /meet 02.01\n\nПрибрати відлік: /remove_meet" : "Напиши дату зустрічі, наприклад: /meet 02.01");
+    return;
   } else {
     long days = daysUntil(day, month);
     time_t t = time(nullptr) + testShift;
@@ -815,14 +829,10 @@ void setMeet(const String& text) {
     meetYear = d.tm_year + 1900 + (month < d.tm_mon + 1 || (month == d.tm_mon + 1 && day < d.tm_mday) ? 1 : 0);
     meetMonth = month;
     meetDay = day;
-    snprintf(reply, sizeof(reply), "💞 Зустріч %02d.%02d.%d. Днів залишилось: %ld", day, month, (int)meetYear, days);
+    snprintf(reply, sizeof(reply), "💞 Зустріч %02d.%02d.%d. Днів залишилось: %ld\n\nПрибрати: /remove_meet", day, month, (int)meetYear, days);
     tgSend(reply);
   }
-  prefs.putInt("meetd", meetDay);
-  prefs.putInt("meetm", meetMonth);
-  prefs.putInt("meety", meetYear);
-  daysChanged = true;
-  reasonVersion = reasonVersion + 1;               // the small hearts may have to make room for the longer text
+  saveMeet();
 }
 
 // commands for Ihor only
@@ -844,6 +854,8 @@ void command(const String& c) {
     askDate();
   } else if (c == "/meet" || c.startsWith("/meet ")) {
     setMeet(c.substring(5));
+  } else if (c == "/remove_meet") {
+    removeMeet();
   } else if (c == "/special_days") {
     listDays();
   } else if (c.startsWith("/remove_day_")) {
@@ -1487,6 +1499,7 @@ void drawSettings(int oy) {
   strip.fillSmoothRoundRect(136, 232 + oy, 48, 4, 2, soft);      // pull here to close
 }
 
+bool meetToday = false;           // today is the day of the meeting
 bool showMeet = false;            // the bottom line shows the countdown now, not the days together
 
 // draw the part of the screen that starts at row "top"
@@ -1651,10 +1664,11 @@ void updateTexts(struct tm& now) {
   specialToday = specialText(now, dateStr, sizeof(dateStr));     // on a special day it replaces the date
 
   meetStr[0] = 0;
+  meetToday = false;
   int today = (now.tm_year + 1900) * 10000 + (now.tm_mon + 1) * 100 + now.tm_mday;        // 20261224
   if (meetDay && today <= meetYear * 10000 + meetMonth * 100 + meetDay) {                 // not over yet
     long n = daysUntil(meetDay, meetMonth);
-    if (n == 0) { snprintf(meetStr, sizeof(meetStr), "Сьогодні зустріч ❤"); specialToday = true; }
+    if (n == 0) { snprintf(meetStr, sizeof(meetStr), "Сьогодні зустріч ❤"); specialToday = meetToday = true; }
     else if (n == 1) snprintf(meetStr, sizeof(meetStr), "Завтра зустріч ❤");
     else snprintf(meetStr, sizeof(meetStr), "%ld %s до зустрічі ❤", n, plural(n, "день", "дні", "днів"));
   }
@@ -2241,9 +2255,11 @@ void loop() {
   if (!getLocalTime(&now, 0)) return;       // no time yet: try again
   static long shownShift = 0;
   static bool newDay = false;
+  static uint32_t previewAt = 0;
   if (testShift && millis() - testAt > 300000) testShift = 0;               // /day is over
   if (daysChanged) { daysChanged = false; lastMinute = -1; newDay = true; }
   if (testShift != shownShift) { shownShift = testShift; lastMinute = -1; newDay = true; }
+  if (newDay) previewAt = millis();
   if (testShift) { time_t t = time(nullptr) + testShift; localtime_r(&t, &now); }
 
   static bool isOpen = false;               // is the message card open (or opening)?
@@ -2516,8 +2532,9 @@ void loop() {
     redraw = true;
   }
 
-  // ----- the bottom line changes every 10 seconds -----
-  bool turnMeet = meetStr[0] && millis() / 10000 % 2;
+  // ----- the countdown: 5 minutes every 2 hours, and all day on the day of the meeting -----
+  bool turnMeet = meetStr[0] && (meetToday || (now.tm_hour % 2 == 0 && now.tm_min < 5)
+                                 || (previewAt && millis() - previewAt < 60000));     // and 1 minute after /meet or /day
   if (turnMeet != showMeet) { showMeet = turnMeet; redraw = true; }
 
   // ----- draw -----
