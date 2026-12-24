@@ -489,6 +489,7 @@ bool sendMenu() {
     "{\"command\":\"add_special_day\",\"description\":\"Додати особливий день\"},"
     "{\"command\":\"write_text_to_day\",\"description\":\"Змінити текст особливого дня\"},"
     "{\"command\":\"special_days\",\"description\":\"Усі особливі дні\"},"
+    "{\"command\":\"meet\",\"description\":\"Відлік до зустрічі\"},"
     "{\"command\":\"day\",\"description\":\"Показати інший день на 5 хвилин\"},"
     "{\"command\":\"photos\",\"description\":\"Показати всі фото на годиннику\"},"
     "{\"command\":\"remove\",\"description\":\"Видалити фото\"},"
@@ -766,6 +767,64 @@ void showDay(const String& text) {
   tgSend(reply);
 }
 
+// ---------- countdown to the next meeting (/meet 02.01) ----------
+volatile int meetDay = 0, meetMonth = 0, meetYear = 0;   // 0 = no countdown
+
+// How many days from today until this date? 0 = today
+long daysUntil(int day, int month) {
+  // 1. what day is it today?
+  time_t nowSec = time(nullptr) + testShift;
+  struct tm today;
+  localtime_r(&nowSec, &today);    // now "today" knows the year, month and day
+  today.tm_hour = 12;
+  today.tm_min = 0;
+  today.tm_sec = 0;
+  // 2. the date of the meeting
+  struct tm meet = { };
+  meet.tm_year = today.tm_year;    // the same year as today
+  meet.tm_mon  = month - 1;        // tm_mon counts from 0
+  meet.tm_mday = day;
+  meet.tm_hour = 12;
+  meet.tm_isdst = -1;
+  // 3. turn both into seconds and subtract
+  long a = mktime(&today);
+  long b = mktime(&meet);
+  long days = lround((b - a) / 3600.0 / 24);     // round: one day in March has only 23 hours
+  // 4. already over this year? then it is next year
+  if (days < 0) {
+    meet.tm_year++;
+    meet.tm_isdst = -1;
+    b = mktime(&meet);
+    days = lround((b - a) / 3600.0 / 24);
+  }
+  return days;
+}
+
+void setMeet(const String& text) {
+  char reply[160];
+  int day = 0, month = 0;
+  if (!readDate(text, day, month)) {
+    if (meetDay) tgSend("🗑 Відлік вимкнено. Увімкнути: /meet 02.01");
+    else tgSend("Напиши дату зустрічі, наприклад: /meet 02.01");
+    meetDay = 0;
+  } else {
+    long days = daysUntil(day, month);
+    time_t t = time(nullptr) + testShift;
+    struct tm d;
+    localtime_r(&t, &d);
+    meetYear = d.tm_year + 1900 + (month < d.tm_mon + 1 || (month == d.tm_mon + 1 && day < d.tm_mday) ? 1 : 0);
+    meetMonth = month;
+    meetDay = day;
+    snprintf(reply, sizeof(reply), "💞 Зустріч %02d.%02d.%d. Днів залишилось: %ld", day, month, (int)meetYear, days);
+    tgSend(reply);
+  }
+  prefs.putInt("meetd", meetDay);
+  prefs.putInt("meetm", meetMonth);
+  prefs.putInt("meety", meetYear);
+  daysChanged = true;
+  reasonVersion = reasonVersion + 1;               // the small hearts may have to make room for the longer text
+}
+
 // commands for Ihor only
 void command(const String& c) {
   askedReason = false;                        // another command: forget the unfinished questions
@@ -783,6 +842,8 @@ void command(const String& c) {
     addReason(c.substring(8));
   } else if (c == "/add_special_day" || c == "/write_text_to_day") {
     askDate();
+  } else if (c == "/meet" || c.startsWith("/meet ")) {
+    setMeet(c.substring(5));
   } else if (c == "/special_days") {
     listDays();
   } else if (c.startsWith("/remove_day_")) {
@@ -810,9 +871,9 @@ void command(const String& c) {
   } else if (c.startsWith("/remove_")) {
     tgSend(removePhoto(c.substring(8).toInt()) ? "🗑 Видалено" : "Такого фото вже немає");
   } else {
-    static char reply[900];
+    static char reply[1100];
     snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/reason – маленьке нагадування\n/reasons – які ще чекають\n/add_special_day – додати особливий день\n/write_text_to_day – змінити текст дня\n/special_days – усі особливі дні\n/gift – підготувати як подарунок\n"
-             "/intro – показати заставку зараз\n/day 13.01 – показати інший день на 5 хвилин\n/photos – усі фото, і як їх видалити\n\nФото: %d", (int)photoCount);
+             "/intro – показати заставку зараз\n/day 13.01 – показати інший день на 5 хвилин\n/meet 02.01 – відлік до зустрічі\n/photos – усі фото, і як їх видалити\n\nФото: %d", (int)photoCount);
     tgSend(reply);
   }
 }
@@ -1057,7 +1118,7 @@ void loadPage() {
 }
 
 // ---------- drawing ----------
-char timeStr[6] = "", dateStr[80] = "", daysStr[48] = "";
+char timeStr[6] = "", dateStr[80] = "", daysStr[48] = "", meetStr[64] = "";
 float openE = 0;                  // 0 = clock screen, 1 = message open, in between = moving
 
 float lerpf(float a, float b, float t) { return a + (b - a) * t; }
@@ -1102,6 +1163,7 @@ bool updateMinis() {
   for (int m = 0; m < MINIS; m++) {
     bool alive = false;
     for (int k = 0; k < n; k++) if (ids[k] == miniId[m]) alive = true;
+    if (meetDay && miniPlace[m] % 4 == 3) alive = false;         // the bottom places are for the countdown text
     if (!alive) miniId[m] = -1;
     else taken |= 1 << miniPlace[m];
   }
@@ -1112,7 +1174,7 @@ bool updateMinis() {
     if (shown) continue;
     if (empty < 0) break;                                        // 6 hearts already: the others wait
     int place;
-    do place = random(0, 8); while (taken >> place & 1);
+    do place = random(0, 8); while ((taken >> place & 1) || (meetDay && place % 4 == 3));
     taken |= 1 << place;
     static const int ROW[4] = {64, 108, 152, 215};
     miniId[empty] = ids[k];
@@ -1425,6 +1487,8 @@ void drawSettings(int oy) {
   strip.fillSmoothRoundRect(136, 232 + oy, 48, 4, 2, soft);      // pull here to close
 }
 
+bool showMeet = false;            // the bottom line shows the countdown now, not the days together
+
 // draw the part of the screen that starts at row "top"
 void drawStrip(int top) {
   if (setE >= 1) {                                    // only the settings are visible
@@ -1448,7 +1512,7 @@ void drawStrip(int top) {
     if (strip.textWidth(dateStr) > 310) strip.setFont(&smallFont);   // a long text: the smaller font
     strip.drawString(dateStr, 160, 190 - top);
     strip.setFont(&ukFont);
-    strip.drawString(daysStr, 160, 213 - top);
+    strip.drawString(showMeet && meetStr[0] ? meetStr : daysStr, 160, 213 - top);
   }
 
   if (e < 0.2f && uiA >= 1)
@@ -1585,6 +1649,15 @@ void updateTexts(struct tm& now) {
   daysTogether = passedDays;
   snprintf(daysStr, sizeof(daysStr), "%ld %s разом", passedDays, plural(passedDays, "день", "дні", "днів"));
   specialToday = specialText(now, dateStr, sizeof(dateStr));     // on a special day it replaces the date
+
+  meetStr[0] = 0;
+  int today = (now.tm_year + 1900) * 10000 + (now.tm_mon + 1) * 100 + now.tm_mday;        // 20261224
+  if (meetDay && today <= meetYear * 10000 + meetMonth * 100 + meetDay) {                 // not over yet
+    long n = daysUntil(meetDay, meetMonth);
+    if (n == 0) { snprintf(meetStr, sizeof(meetStr), "Сьогодні зустріч ❤"); specialToday = true; }
+    else if (n == 1) snprintf(meetStr, sizeof(meetStr), "Завтра зустріч ❤");
+    else snprintf(meetStr, sizeof(meetStr), "%ld %s до зустрічі ❤", n, plural(n, "день", "дні", "днів"));
+  }
 }
 
 // ---------- the opening ----------
@@ -2141,6 +2214,9 @@ void setup() {
   loadPhotoList();
   loadDays();
   loadReasonList();
+  meetYear = prefs.getInt("meety", 0);
+  meetMonth = prefs.getInt("meetm", 0);
+  meetDay = prefs.getInt("meetd", 0);
   lightUser = prefs.getInt("light", 0);
   introNow = prefs.getBool("intro", false);    // Ihor sent /gift: play the opening after this start
 
@@ -2439,6 +2515,10 @@ void loop() {
     openE = t >= 1 ? target : lerpf(animFrom, target, k);
     redraw = true;
   }
+
+  // ----- the bottom line changes every 10 seconds -----
+  bool turnMeet = meetStr[0] && millis() / 10000 % 2;
+  if (turnMeet != showMeet) { showMeet = turnMeet; redraw = true; }
 
   // ----- draw -----
   static float turn = 0;                    // 0..1 = half a circle
