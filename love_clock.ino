@@ -8,6 +8,7 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include "font_uk.h"          // our font with Ukrainian letters
+#include "font_small.h"       // the same font, smaller: for long words
 #include "font_big.h"         // the same font, bigger: for the opening
 #include "emoji.h"            // colour emoji for the opening
 #include "heart_frames.h"     // 96 ready pictures of the turning heart
@@ -96,6 +97,8 @@ public:
 LGFX tft;  // our screen object
 lgfx::PointerWrapper ukData;
 lgfx::VLWfont ukFont;        // our font with Ukrainian letters
+lgfx::PointerWrapper smallData;
+lgfx::VLWfont smallFont;     // a real smaller font: shrinking the normal one loses pixels and breaks the letters
 
 // Where is the finger? This touchscreen reports y upside down and squeezed (top = 133, bottom = 0),
 // and x a little to the left. The numbers come from real touches on buttons whose places we know.
@@ -1163,15 +1166,15 @@ void button(const char* text, int x, int y, int w, int h, bool strong, int oy) {
 }
 
 // big digits, each in its own place, so that they don't jump from side to side
-void bigDigits(const char* text, int cx, int y, float scale) {
+void bigDigits(const char* text, int cx, int y, int digit, int colon) {
   float width = 0;
-  for (const char* p = text; *p; p++) width += (*p == ':' || *p == '.' ? 13 : 28) * scale;
+  for (const char* p = text; *p; p++) width += *p == ':' || *p == '.' ? colon : digit;
   float x = cx - width / 2;
   strip.setFont(&fonts::Orbitron_Light_32);
-  strip.setTextSize(scale);
+  strip.setTextSize(1);
   strip.setTextColor(TFT_WHITE);
   for (const char* p = text; *p; p++) {
-    float w = (*p == ':' || *p == '.' ? 13 : 28) * scale;
+    float w = *p == ':' || *p == '.' ? colon : digit;
     char one[2] = {*p, 0};
     strip.drawString(one, x + w / 2, y);
     x += w;
@@ -1205,10 +1208,9 @@ void drawSettings(int oy) {
       uint16_t back = blend(on ? topC : cardC, WHITE_C, press ? 0.25f : 0);
       strip.fillSmoothRoundRect(x, y + oy, 100, 90, 16, back);
       icon(k, x + 50, y + 24 + oy, on ? bg : soft, back);
-      int wide = strip.textWidth(names[k]);
-      if (wide > 88) strip.setTextSize(88.0f / wide);            // a long word: a little smaller
+      strip.setFont(&smallFont);
       label(names[k], x + 50, y + 54 + oy, on ? bg : white);
-      strip.setTextSize(1);
+      strip.setFont(&ukFont);
       if (k == 0) snprintf(t, sizeof(t), photoCount ? "%d" : "ще немає", (int)photoCount);
       if (k == 1) minSec(timerNow() + 999, t, sizeof(t));
       if (k == 2) minSec(watchNow(), t, sizeof(t));
@@ -1235,7 +1237,7 @@ void drawSettings(int oy) {
       const char* units[] = {"год", "хв", "сек"};
       label(units[timerUnit], 96 + timerUnit * 64, 146 + oy, soft);
     }
-    bigDigits(t, 160, 103 + oy, 0.92f);
+    bigDigits(t, 160, 103 + oy, 26, 12);
     if (alertOn) button("Добре", 10, 168, 300, 56, true, oy);
     else {
       button("", 8, 74, 56, 58, false, oy);
@@ -1251,7 +1253,7 @@ void drawSettings(int oy) {
     uint32_t ms = watchNow();
     snprintf(t, sizeof(t), "%02u:%02u:%02u.%u", (unsigned)(ms / 3600000), (unsigned)(ms / 60000 % 60),
              (unsigned)(ms / 1000 % 60), (unsigned)(ms / 100 % 10));
-    bigDigits(t, 160, 103 + oy, 1.25f);
+    bigDigits(t, 160, 103 + oy, 29, 13);
     button(watchRun ? "Стоп" : "Старт", 10, 168, 145, 56, true, oy);
     button("Скинути", 165, 168, 145, 56, false, oy);
   }
@@ -1296,10 +1298,9 @@ void drawStrip(int top) {
     strip.setTextSize(1);
     strip.setTextDatum(middle_center);
     strip.setTextColor(blend(bgC, WHITE_C, a));
-    int wide = strip.textWidth(dateStr);
-    if (wide > 306) strip.setTextSize(306.0f / wide);  // a long text: a little smaller
+    if (strip.textWidth(dateStr) > 310) strip.setFont(&smallFont);   // a long text: the smaller font
     strip.drawString(dateStr, 160, 190 - top);
-    strip.setTextSize(1);
+    strip.setFont(&ukFont);
     strip.drawString(daysStr, 160, 213 - top);
   }
 
@@ -1965,6 +1966,8 @@ void setup() {
 
   ukData.set(font_uk, sizeof(font_uk));
   ukFont.loadFont(&ukData);                    // our Ukrainian font
+  smallData.set(font_small, sizeof(font_small));
+  smallFont.loadFont(&smallData);
 
   prefs.begin("clock", false);                 // open storage "clock"
   tzChoice = prefs.getString("tzmode", "auto"); // default: find it by the internet address
