@@ -48,6 +48,8 @@ const Say SAY[] = {
   {"Я вже вдома",   "Аліска: Я вже вдома 🏠"},
   {"Добраніч",      "Аліска: Добраніч 🌙"},
 };
+// Letters: "Відкрий, коли..." and 4 envelopes. Ihor writes the letters in Telegram: /letters
+const char* const LETTERS[4] = {"сумно", "сумуєш за мною", "не спиться", "злишся на мене"};
 // =============================================
 
 // Kyiv time with automatic summer/winter switch
@@ -128,7 +130,7 @@ void calmTouch() {
 // ----- from the numbers of the touch chip to the place on the screen -----
 // The glass of this board is not exact: its left and right side do not even agree about what is level. So we use a formula
 // with 6 numbers for x and 6 for y. /touch finds them: Ihor touches 20 crosses, and the clock calculates (see calibrateTouch).
-const float TOUCH_MAP[12] = {160.7f, 0, 158.7f, 0, 0, 0,   119.8f, 120.8f, -19.8f, 0, 0, 0};
+const float TOUCH_MAP[12] = {162.57f, 0.25f, 145.22f, 3.31f, -2.08f, -0.03f,   87.53f, 134.14f, -8.62f, 8.40f, 12.24f, 3.16f};   // our first board
 float touchMap[12];
 void touchTerms(float a, float b, float* t) {                    // a = up-down, b = left-right, 0..4095
   float u = (a - 2900) / 1000, v = (b - 2050) / 1650;
@@ -604,7 +606,7 @@ bool jpegSize(const char* path, int& w, int& h) {
 }
 
 // keep only what our font can show: coloured hearts become ❤, other emoji are removed
-void cleanText(char* s) {
+void cleanText(char* s, bool keepLines = false) {
   uint8_t* r = (uint8_t*)s;
   uint8_t* w = (uint8_t*)s;
   while (*r) {
@@ -615,7 +617,7 @@ void cleanText(char* s) {
     } else if (len == 3 && r[0] == 0xEF && r[1] == 0xB8 && r[2] == 0x8F) {
       // invisible "emoji style" mark after a heart: skip
     } else if (*r == '\n' || *r == '\r' || *r == '\t') {
-      *w++ = ' ';
+      *w++ = keepLines && *r == '\n' ? '\n' : ' ';
     } else {
       for (int k = 0; k < len; k++) *w++ = r[k];
     }
@@ -801,6 +803,7 @@ bool sendMenu() {
   String body = String("{\"scope\":{\"type\":\"chat\",\"chat_id\":") + MY_CHAT_ID + "},\"commands\":["
     "{\"command\":\"reason\",\"description\":\"Маленьке нагадування\"},"
     "{\"command\":\"reasons\",\"description\":\"Які нагадування ще чекають\"},"
+    "{\"command\":\"letters\",\"description\":\"Листи «Відкрий, коли...»\"},"
     "{\"command\":\"add_special_day\",\"description\":\"Додати особливий день\"},"
     "{\"command\":\"write_text_to_day\",\"description\":\"Змінити текст особливого дня\"},"
     "{\"command\":\"special_days\",\"description\":\"Усі особливі дні\"},"
@@ -916,6 +919,99 @@ void listReasons() {
   }
   all += "\n\nВидалити останнє: /reason_undo";
   tgSend(all.c_str());
+}
+
+// ---------- letters: "Open when..." ----------
+// Ihor writes them in Telegram, the clock keeps them in /l0.txt ... /l3.txt. She sees 4 envelopes and opens the one she needs.
+const int LETTER_MAX = 1000;          // so many symbols fit into one letter
+volatile uint8_t letterHas = 0;       // bit k = letter k is written
+volatile uint8_t letterSeen = 0;      // bit k = she has already opened it
+volatile uint8_t letterTell = 0;      // loop -> Telegram task: bit k = she has opened it right now
+int askedLetter = -1;                 // Ihor wrote /letter_1: his next message is this letter
+
+String readLetter(int k) {
+  char path[16];
+  snprintf(path, sizeof(path), "/l%d.txt", k);
+  if (!LittleFS.exists(path)) return String();
+  File f = LittleFS.open(path, "r");
+  String text = f.readString();
+  f.close();
+  return text;
+}
+
+void setLetterBit(volatile uint8_t& bits, int k, bool on) {      // both processor cores change these numbers
+  portENTER_CRITICAL(&photoLock);
+  bits = on ? bits | 1 << k : bits & ~(1 << k);
+  portEXIT_CRITICAL(&photoLock);
+}
+
+void loadLetters() {                                             // after a start
+  letterSeen = prefs.getInt("lseen", 0);
+  for (int k = 0; k < 4; k++) {
+    char path[16];
+    snprintf(path, sizeof(path), "/l%d.txt", k);
+    if (LittleFS.exists(path)) setLetterBit(letterHas, k, true);
+  }
+}
+
+void listLetters() {
+  String all = "💌 Листи «Відкрий, коли...»\n";
+  char line[220];
+  for (int k = 0; k < 4; k++) {
+    bool has = letterHas >> k & 1;
+    snprintf(line, sizeof(line), "\n%d. %s – %s\n%s: /letter_%d\n", k + 1, LETTERS[k],
+             !has ? "ще немає" : letterSeen >> k & 1 ? "вона вже відкривала" : "запечатаний", has ? "переписати" : "написати", k + 1);
+    all += line;
+    if (has) { snprintf(line, sizeof(line), "видалити: /remove_letter_%d\n", k + 1); all += line; }
+  }
+  all += "\nНа годиннику: палець вгору, потім «Листи»";
+  tgSend(all.c_str());
+}
+
+void askLetter(int k) {
+  if (k < 0 || k > 3) { listLetters(); return; }
+  String now = readLetter(k);
+  if (now.length()) tgSend(("Зараз там написано:\n\n" + now).c_str());
+  char reply[240];
+  snprintf(reply, sizeof(reply), "✍️ Напиши лист «Відкрий, коли %s» наступним повідомленням (до %d символів)", LETTERS[k], LETTER_MAX);
+  tgSend(reply);
+  askedLetter = k;
+}
+
+void saveLetter(int k, const String& text) {
+  char* buf = strdup(text.c_str());
+  if (!buf) { tgSend("⚠️ Зараз замало пам'яті. Спробуй ще раз"); return; }
+  cleanText(buf, true);
+  int letters = 0;
+  for (char* c = buf; *c; c++) if ((*c & 0xC0) != 0x80) letters++;       // Ukrainian letters take 2 bytes
+  char reply[240], path[16];
+  if (letters == 0 || letters > LETTER_MAX) {
+    free(buf);
+    askedLetter = k;
+    snprintf(reply, sizeof(reply), "Потрібно від 1 до %d символів, а тут %d. Напиши ще раз", LETTER_MAX, letters);
+    tgSend(reply);
+    return;
+  }
+  snprintf(path, sizeof(path), "/l%d.txt", k);
+  File f = LittleFS.open(path, "w");
+  bool ok = f && f.print(buf) == strlen(buf);
+  if (f) f.close();
+  free(buf);
+  if (!ok) { tgSend("⚠️ Не вийшло зберегти. Спробуй ще раз"); return; }
+  setLetterBit(letterHas, k, true);
+  setLetterBit(letterSeen, k, false);                            // a new letter is closed again
+  prefs.putInt("lseen", letterSeen);
+  snprintf(reply, sizeof(reply), "💌 Запечатано: «Відкрий, коли %s»\n\nУсі листи: /letters", LETTERS[k]);
+  tgSend(reply);
+}
+
+void removeLetter(int k) {
+  if (k < 0 || k > 3 || !(letterHas >> k & 1)) { tgSend("Такого листа немає: /letters"); return; }
+  char path[16];
+  snprintf(path, sizeof(path), "/l%d.txt", k);
+  setLetterBit(letterHas, k, false);
+  LittleFS.remove(path);
+  tgSend("🗑 Лист видалено");
 }
 
 // ---------- special days that Ihor adds from Telegram ----------
@@ -1155,12 +1251,19 @@ void setMeet(const String& text) {
 void command(const String& c) {
   askedReason = false;                        // another command: forget the unfinished questions
   askedDay = 0;
+  askedLetter = -1;
   if (c == "/gift") {
     prefs.putBool("intro", true);
     tgSend("🎁 Готово. Вимкни годинник: заставка зіграє один раз, коли його увімкнуть наступного разу і він знайде Wi-Fi");
   } else if (c == "/intro") {
     introNow = true;
     tgSend("🎬 Показую заставку");
+  } else if (c == "/letters" || c == "/letter") {
+    listLetters();
+  } else if (c.startsWith("/letter_")) {
+    askLetter(c.substring(8).toInt() - 1);
+  } else if (c.startsWith("/remove_letter_")) {
+    removeLetter(c.substring(15).toInt() - 1);
   } else if (c == "/touch") {
     touchAsk = true;
     tgSend("🎯 На годиннику будуть 20 хрестиків. Візьми щось тонке і не гостре (кришечку від ручки), торкнись центру кожного і тримай, поки він не зникне");
@@ -1202,8 +1305,8 @@ void command(const String& c) {
   } else if (c.startsWith("/remove_")) {
     tgSend(removePhoto(c.substring(8).toInt()) ? "🗑 Видалено" : "Такого фото вже немає");
   } else {
-    static char reply[1100];
-    snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/reason – маленьке нагадування\n/reasons – які ще чекають\n/add_special_day – додати особливий день\n/write_text_to_day – змінити текст дня\n/special_days – усі особливі дні\n/gift – підготувати як подарунок\n"
+    static char reply[1200];
+    snprintf(reply, sizeof(reply), "Просто напиши текст або надішли фото.\n\n/reason – маленьке нагадування\n/reasons – які ще чекають\n/letters – листи «Відкрий, коли...»\n/add_special_day – додати особливий день\n/write_text_to_day – змінити текст дня\n/special_days – усі особливі дні\n/gift – підготувати як подарунок\n"
              "/intro – показати заставку зараз\n/day 13.01 – показати інший день на 5 хвилин\n/meet 02.01 – відлік до зустрічі\n/photos – усі фото, і як їх видалити\n/touch – налаштувати дотик\n\nФото: %d", (int)photoCount);
     tgSend(reply);
   }
@@ -1242,6 +1345,7 @@ bool tgCheckMessages() {
     else if (text[0] == '/') command(text);
     else if (text.length() && askedDay) dayAnswer(text);
     else if (text.length() && askedReason) { askedReason = false; addReason(text); }
+    else if (text.length() && askedLetter >= 0) { int k = askedLetter; askedLetter = -1; saveLetter(k, text); }
     else if (text.length()) { deliver(text); tgSend("💌 Доставлено на годинник"); }
     else tgSend("Я розумію тільки текст і фото 🙂");
     break;                                                      // we ask for one message at a time
@@ -1316,6 +1420,8 @@ void telegramTask(void*) {
       if (reasonRead && tgSend("Аліска прочитала твоє маленьке нагадування ❤️")) reasonRead = false;
       for (int k = 0; k < 6; k++)
         if (sayNow & 1 << k && tgSend(SAY[k].message)) sayDone(k);
+      for (int k = 0; k < 4; k++)
+        if (letterTell >> k & 1 && tgSend((String("💌 Аліска відкрила лист «Відкрий, коли ") + LETTERS[k] + "»").c_str())) setLetterBit(letterTell, k, false);
       if (drawings) sendDrawing();
       if (touchDone) {
         char text[240];
@@ -1420,27 +1526,19 @@ int photosIn(const String& text) {
   return comma > 0 && comma < end ? text.substring(comma + 1, end).toInt() : 0;
 }
 
-// fill the card: up to 4 lines, word by word, starting at pageStart
-void loadPage() {
-  const int W = 268;
-  String text = loadMsg(qPos);
-  pagePhoto = -1;
-  if (text[0] == PHOTO_MARK) {              // mark, number, end, text
-    int end = text.indexOf(PHOTO_END);
-    if (end > 0) pagePhoto = text.substring(1, end).toInt();
-    text = text.substring(end > 0 ? end + 1 : 2);
-  }
-  int len = text.length(), pos = pageStart;
+// cut a text into lines, word by word, starting at pos. Returns where the next page starts
+int cutLines(const String& text, int pos, int W, int most, String* out, int& n) {
+  int len = text.length();
   strip.setFont(&ukFont);
   strip.setTextSize(1);
-  pageLines = 0;
-  while (pageLines < 4) {
+  n = 0;
+  while (n < most) {
     while (pos < len && text[pos] == ' ') pos++;
     if (pos >= len) break;
     String line;
-    while (pos < len) {
-      int sp = text.indexOf(' ', pos);
-      if (sp < 0) sp = len;
+    while (pos < len && text[pos] != '\n') {
+      int sp = pos;
+      while (sp < len && text[sp] != ' ' && text[sp] != '\n') sp++;
       String test = line.length() ? line + " " + text.substring(pos, sp) : text.substring(pos, sp);
       if (strip.textWidth(test.c_str()) <= W) { line = test; pos = sp; while (pos < len && text[pos] == ' ') pos++; continue; }
       if (line.length() == 0) {                         // one very long word: cut it letter by letter
@@ -1454,13 +1552,34 @@ void loadPage() {
       }
       break;
     }
-    pageLine[pageLines++] = line;
+    if (pos < len && text[pos] == '\n') pos++;          // in letters: he started a new line here
+    out[n++] = line;
   }
-  pageNext = pos;
-  pageLen = len;
-  hasNext = pageNext < len || qPos + 1 < qCount;
+  return pos;
+}
+
+// fill the card: up to 4 lines, starting at pageStart
+void loadPage() {
+  String text = loadMsg(qPos);
+  pagePhoto = -1;
+  if (text[0] == PHOTO_MARK) {              // mark, number, end, text
+    int end = text.indexOf(PHOTO_END);
+    if (end > 0) pagePhoto = text.substring(1, end).toInt();
+    text = text.substring(end > 0 ? end + 1 : 2);
+  }
+  pageNext = cutLines(text, pageStart, 268, 4, pageLine, pageLines);
+  pageLen = text.length();
+  hasNext = pageNext < pageLen || qPos + 1 < qCount;
   if (qCount > 1) snprintf(countStr, sizeof(countStr), "%d/%d", qPos + 1, qCount);
   else countStr[0] = 0;
+}
+
+// the letter she reads now
+int letterOpen = -1, letterNext = 0, letterLines = 0;
+String letterText, letterLine[6];
+void turnLetter() {                       // the next page
+  while (letterNext < (int)letterText.length() && letterText[letterNext] == '\n') letterNext++;      // no empty lines at the top
+  letterNext = cutLines(letterText, letterNext, 276, 6, letterLine, letterLines);
 }
 
 // ---------- drawing ----------
@@ -1609,7 +1728,8 @@ void drawRain(int top) {
 }
 
 // ---------- settings: she swipes down to open them. Quick answers: she swipes up ----------
-const int P_TILES = 0, P_TIMER = 1, P_WATCH = 2, P_LIGHT = 3, P_WIFI = 4, P_SAY = 5;
+const int P_TILES = 0, P_TIMER = 1, P_WATCH = 2, P_LIGHT = 3, P_WIFI = 4;
+const int P_SAY = 5, P_LETTERS = 6, P_LETTER = 7;                // these come from below: quick answers, envelopes, one letter
 int setPage = P_TILES;
 bool setOpen = false;             // open (or opening)
 float setE = 0;                   // 0 = hidden above the screen, 1 = covers the whole screen
@@ -1711,6 +1831,11 @@ void icon(int kind, int x, int y, uint16_t c, uint16_t bg) {
       for (int r = 17; r >= 7; r -= 5) strip.fillArc(x, y + 9, r, r - 2, 225, 315, c);
       strip.fillSmoothCircle(x, y + 8, 2, c);
       break;
+    case 7:                                                      // an envelope
+      strip.fillSmoothRoundRect(x - 13, y - 9, 26, 18, 3, c);
+      strip.drawWideLine(x - 11, y - 7, x, y + 2, 0.8f, bg);
+      strip.drawWideLine(x + 11, y - 7, x, y + 2, 0.8f, bg);
+      break;
     case 6:                                                      // a pencil
       strip.drawWideLine(x - 4, y + 4, x + 6, y - 6, 3.4f, c);
       strip.drawWideLine(x - 10, y + 10, x - 6, y + 6, 1.2f, c);
@@ -1752,7 +1877,7 @@ void bigDigits(const char* text, int cx, int y, int digit, int colon) {
 // oy = where the top of the settings is, seen from this strip
 void drawSettings(int oy) {
   uint16_t bg = rgb(bgC), card = rgb(cardC), white = TFT_WHITE, soft = blend(topC, WHITE_C, 0.3f);
-  char t[40];
+  char t[80];
   strip.fillRect(0, oy, 320, 240, bg);
   strip.setFont(&ukFont);
   strip.setTextSize(1);
@@ -1770,9 +1895,56 @@ void drawSettings(int oy) {
       label(text, x + w / 2, y + h / 2 + oy, on ? bg : white);
     };
     for (int k = 0; k < 6; k++) tile(SAY[k].text, 6 + k % 2 * 157, 40 + k / 2 * 49, 151, 44, k == sayLit);
-    tile("", 6, 189, 308, 45, false);
-    icon(6, 100, 211 + oy, rgb(topC), card);
-    label("Намалювати", 172, 211 + oy, white);
+    bool two = letterHas;                                        // is there a letter? Then two buttons
+    tile("", 6, 189, two ? 151 : 308, 45, false);
+    icon(6, two ? 34 : 100, 211 + oy, rgb(topC), card);
+    label(two ? "Малюнок" : "Намалювати", two ? 95 : 172, 211 + oy, white);
+    if (two) {
+      tile("", 163, 189, 151, 45, false);
+      icon(7, 204, 211 + oy, rgb(topC), rgb(cardC));
+      label("Листи", 254, 211 + oy, white);
+    }
+    return;
+  }
+  const uint8_t PAPER[3] = {255, 240, 232}, INK[3] = {74, 20, 58};
+  if (setPage == P_LETTERS) {                                    // 4 envelopes
+    strip.fillSmoothRoundRect(136, 3 + oy, 48, 4, 2, soft);
+    strip.drawWideLine(16, 20 + oy, 9, 27 + oy, 1.4f, soft);     // back
+    strip.drawWideLine(9, 27 + oy, 16, 34 + oy, 1.4f, soft);
+    label("Назад", 51, 27 + oy, soft);
+    label("Відкрий, коли...", 190, 27 + oy, white);
+    for (int k = 0; k < 4; k++) {
+      int x = 6 + k % 2 * 157, y = 48 + k / 2 * 94, cx = x + 75, cy = y + 35 + oy;
+      if (y + oy > STRIP_H || y + 88 + oy < 0) continue;         // not in this strip
+      bool has = letterHas >> k & 1, seen = letterSeen >> k & 1;
+      uint16_t back = has ? blend(cardC, WHITE_C, fingerDown && inside(x, y, 151, 88) ? 0.25f : 0) : blend(bgC, cardC, 0.45f);
+      uint16_t paper = has ? rgb(PAPER) : blend(bgC, PAPER, 0.35f), line = has ? blend(PAPER, INK, 0.3f) : back;
+      strip.fillSmoothRoundRect(x, y + oy, 151, 88, 16, back);
+      if (has && seen) {                                         // opened: the flap is up, a sheet looks out
+        strip.fillTriangle(cx - 24, cy - 10, cx + 24, cy - 10, cx, cy - 27, blend(PAPER, INK, 0.25f));
+        strip.fillSmoothRoundRect(cx - 18, cy - 20, 36, 26, 2, TFT_WHITE);
+        flatHeart(strip, cx, cy - 13, 4, rgb(MINI_C));
+      }
+      strip.fillSmoothRoundRect(cx - 24, cy - 12, 48, 32, 5, paper);
+      strip.drawWideLine(cx - 22, cy - 9, cx, cy + 6, 0.9f, line);
+      strip.drawWideLine(cx + 22, cy - 9, cx, cy + 6, 0.9f, line);
+      if (has && !seen) strip.fillSmoothCircle(cx, cy + 5, 5, rgb(MINI_C));          // the seal
+      if (strip.textWidth(LETTERS[k]) > 136) strip.setFont(&smallFont);
+      label(LETTERS[k], cx, y + 70 + oy, has ? white : blend(bgC, WHITE_C, 0.4f));
+      strip.setFont(&ukFont);
+    }
+    return;
+  }
+  if (setPage == P_LETTER) {                                     // a sheet of paper
+    strip.fillSmoothRoundRect(6, 6 + oy, 308, 180, 12, rgb(PAPER));
+    strip.setFont(&smallFont);
+    snprintf(t, sizeof(t), "Відкрий, коли %s", LETTERS[letterOpen]);
+    label(t, 160, 21 + oy, blend(PAPER, INK, 0.5f));
+    strip.setFont(&ukFont);
+    strip.setTextDatum(middle_left);
+    for (int k = 0; k < letterLines; k++) label(letterLine[k].c_str(), 22, 45 + (6 - letterLines) * 12 + k * 24 + oy, rgb(INK));
+    strip.setTextDatum(middle_center);
+    button(letterNext < (int)letterText.length() ? "Далі" : "Закрити", 6, 192, 308, 42, true, oy);
     return;
   }
   if (setPage == P_TILES) {
@@ -1967,7 +2139,7 @@ void drawStrip(int top) {
 
   heart.pushSprite(&strip, (int)lerpf(160, 35, e) - HW / 2, (int)lerpf(66, 28, e) - HH / 2 - top, bg);
   if (e >= 0.5f) drawRain(top);                       // in front of the card
-  if (setE > 0) drawSettings((int)((setPage == P_SAY ? 1 - setE : setE - 1) * 240) - top);     // slides over everything
+  if (setE > 0) drawSettings((int)((setPage >= P_SAY ? 1 - setE : setE - 1) * 240) - top);     // slides over everything
   strip.pushSprite(0, top);
   tft.waitDMA();      // it is sent in the background: wait, or the next strip would overwrite it
 }
@@ -3628,6 +3800,36 @@ bool settingsTap(int minuteOfDay) {
   return false;
 }
 
+// a tap on the pages that come from below. Returns true if she wants to draw
+bool sayTap() {
+  if (setPage == P_SAY) {
+    if (fingerY < 38) { if (fingerX > 250) showSettings(false); }           // the x
+    else if (fingerY >= 186) {
+      if (!letterHas || fingerX < 160) return true;
+      setPage = P_LETTERS;
+    }
+    else if (sayLit < 0) {
+      sayLit = min(2, (int)(fingerY - 38) / 49) * 2 + (fingerX >= 160);
+      sayAt = millis();
+      sayAdd(sayLit);
+    }
+  } else if (setPage == P_LETTERS) {
+    if (fingerY < 46) { if (fingerX < 130) setPage = P_SAY; return false; }  // Back
+    int k = (fingerY >= 139) * 2 + (fingerX >= 160);
+    if (!(letterHas >> k & 1)) return false;                                // not written yet
+    letterText = readLetter(k);
+    letterOpen = k;
+    letterNext = 0;
+    turnLetter();
+    setPage = P_LETTER;
+    setLetterBit(letterSeen, k, true);
+    prefs.putInt("lseen", letterSeen);
+    setLetterBit(letterTell, k, true);                                      // tell Ihor
+  } else if (letterNext < (int)letterText.length()) turnLetter();            // a letter: the next page
+  else if (fingerY >= 186) showSettings(false);
+  return false;
+}
+
 // Connect to Wi-Fi. We keep our OWN copy of the name and password, so a power cut never erases them.
 void connectWifi() {
   String ssid = prefs.getString("ssid", "");
@@ -3702,6 +3904,7 @@ void setup() {
   loadPhotoList();
   loadDays();
   loadReasonList();
+  loadLetters();
   meetYear = prefs.getInt("meety", 0);
   meetMonth = prefs.getInt("meetm", 0);
   meetDay = prefs.getInt("meetd", 0);
@@ -3995,22 +4198,15 @@ void loop() {
         showSettings(false);
         setPage = P_TIMER;                                      // keep this page while it slides away
       }
-    } else if (tap && setOpen && setE >= 1 && setPage == P_SAY) {
-      if (fingerY >= 186) {                                     // she wants to draw
+    } else if (tap && setOpen && setE >= 1 && setPage >= P_SAY) {
+      redraw = true;
+      if (sayTap()) {                                           // she wants to draw
         setOpen = false;
         setE = 0;
         setPage = P_TILES;
-        redraw = true;
         openSketch();
         return;
       }
-      if (fingerY < 38) { if (fingerX > 250) showSettings(false); }       // the x
-      else if (sayLit < 0) {
-        sayLit = min(2, (int)(fingerY - 38) / 49) * 2 + (fingerX >= 160);
-        sayAt = ms;
-        sayAdd(sayLit);
-      }
-      redraw = true;
     } else if (tap && setOpen && setE >= 1) {
       if (settingsTap(minuteOfDay)) {                           // the Photos tile
         openPhotos(photoIds[0]);
@@ -4018,7 +4214,7 @@ void loop() {
         return;
       }
       redraw = true;
-    } else if (pull == (setPage == P_SAY ? 1 : -1) && setOpen) showSettings(false);
+    } else if (pull == (setPage >= P_SAY ? 1 : -1) && setOpen) showSettings(false);
     if (setPage == P_SAY && setOpen && sayLit >= 0 && ms - sayAt > 600) showSettings(false);    // the button was lit long enough
     // holding + or - on the timer page: faster and faster
     if (down && !swiped && setPage == P_TIMER && setE >= 1 && !alertOn && fingerY > 60 && fingerY < 150 && (fingerX < 68 || fingerX > 252)
@@ -4029,7 +4225,7 @@ void loop() {
       changeTimer(fingerX < 68 ? -step : step);
       redraw = true;
     }
-    if (setOpen && !alertOn && ms - usedAt > 120000 && setPage != P_WATCH && setPage != P_TIMER) showSettings(false);   // forgotten
+    if (setOpen && !alertOn && ms - usedAt > (setPage == P_LETTER ? 300000 : 120000) && setPage != P_WATCH && setPage != P_TIMER) showSettings(false);   // forgotten
 
     float target = setOpen ? 1 : 0;
     if (setE != target) {
@@ -4037,6 +4233,7 @@ void loop() {
       setE = t >= 1 ? target : lerpf(setFrom, target, 1 - (1 - t) * (1 - t) * (1 - t));
       redraw = true;
       if (setE <= 0 && !setOpen) {                              // closed
+        if (setPage == P_LETTER) { startRain(8); letterText = String(); }        // she has read it: hearts
         if (sayLit >= 0) { startRain(5); showNote(WiFi.status() == WL_CONNECTED ? "Надіслано Ігорю ❤" : "Надішлю, коли буде Wi-Fi ❤"); }
         sayLit = -1;
         setPage = P_TILES;
